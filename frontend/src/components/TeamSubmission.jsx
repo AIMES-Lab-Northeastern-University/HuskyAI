@@ -75,7 +75,7 @@ export function SubmissionDocument({ data }) {
 
       <div className="flex flex-wrap mt-4 rounded-[10px] bg-[#F7F3EE] border border-[#EFE8DF]">
         {!data.scores_hidden && (
-          <ScoreTile label="AI team score" value={data.ai_score}
+          <ScoreTile label="Team prompting score" value={data.ai_score}
             note={data.ai_score_range ? `members ${fmtScore(data.ai_score_range.min)}–${fmtScore(data.ai_score_range.max)}` : 'PEI'} />
         )}
         {data.my_pei != null && <ScoreTile label="Your own average" value={data.my_pei} note="PEI" />}

@@ -27,6 +27,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 import artifacts
+from document_checks import document_checks
 from challenges import _assert_user_manages_classroom, _session_feed_enabled, get_current_user, get_db
 from database import (
     Artifact,
@@ -313,6 +314,14 @@ async def _detail(db, sub: TeamSubmission, *, for_instructor: bool, viewer_id: s
              for uid, v in per_student.items()),
             key=lambda p: p["name"] or "",
         )
+        # Beside the prompting score, never part of it. A failure here must not
+        # stop the instructor opening or grading the submission.
+        try:
+            out["document_checks"] = await document_checks(
+                db, sub, members=members, per_student=per_student, names=names)
+        except Exception:
+            log.exception("document checks failed for submission %s", sub.id)
+            out["document_checks"] = None
     else:
         mine = per_student.get(viewer_id) or {}
         out["my_pei"] = mine.get("avg_pei")
@@ -389,7 +398,7 @@ def render_submission_pdf(d: dict) -> bytes:
     cols = []
     if not d.get("scores_hidden"):
         rng = d.get("ai_score_range")
-        cols.append(("AI team score (PEI)", _fmt(d.get("ai_score")),
+        cols.append(("Team prompting score (PEI)", _fmt(d.get("ai_score")),
                      f"members {_fmt(rng['min'])}-{_fmt(rng['max'])}" if rng else "", d.get("ai_score")))
     cols.append(("Instructor score", _fmt(d.get("instructor_score")),
                  "not graded yet" if d.get("instructor_score") is None else

@@ -114,6 +114,8 @@ A per-assignment study mode (instructor **Study settings**) comparing a solo con
 
 **Submissions.** However a team session ends, `backend/submissions.py` freezes the document and the AI team score (the equal-weight mean of each student's average PEI, see `docs/metrics-codebook.md`) into a `TeamSubmission`. A turn scored late, after the end, updates that AI score. Instructors list, grade (their score overrides the AI's, which is kept) and download submissions as PDF or a zip; students read and download their own team's.
 
+**Document checks.** The instructor's view of a submission also shows checks on the document itself, computed in `backend/document_checks.py` from the revision history and coach replies (no model call): each section's length against its target, who wrote what share, how much of each section is coach text word for word and whether it was reworked afterwards, and how much was edited in the last five minutes. They sit beside the prompting score and never change it; students do not see them.
+
 Read before changing any of it:
 
 - [docs/collab-study-pending.md](docs/collab-study-pending.md) — what is built, what is blocked on the PI

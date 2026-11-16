@@ -16,6 +16,102 @@ const STATUS = {
   graded:      { label: 'Graded', color: '#0D9488', bg: '#E6F7F6' },
 }
 
+const LENGTH = {
+  empty:     { label: 'Empty', color: '#C8102E' },
+  short:     { label: 'Short', color: '#B45309' },
+  ok:        { label: 'On target', color: '#0D9488' },
+  long:      { label: 'Long', color: '#B45309' },
+  no_target: { label: 'No target', color: '#9A948E' },
+}
+
+const pct = (x) => (x == null ? '—' : `${Math.round(x * 100)}%`)
+
+/**
+ * Facts about the document itself, beside the prompting score and never part
+ * of it: length against each section's target, who wrote what, how much is
+ * coach text word for word, and last-minute edits. Computed from what the app
+ * records; no model is called.
+ */
+function DocumentChecks({ checks }) {
+  if (checks === undefined) return null
+  const lbl = { fontSize: '11px', fontWeight: 700, color: '#6B6560', textTransform: 'uppercase', letterSpacing: '0.6px' }
+  const box = { padding: '10px 12px', background: '#fff', border: '1px solid #EFE8DF', borderRadius: '9px' }
+  if (checks === null) {
+    return <div style={{ ...box, fontSize: '12px', color: '#9A948E' }}>Document checks could not be worked out for this submission.</div>
+  }
+  const { sections, students, flags } = checks
+  return (
+    <div style={{ display: 'grid', gap: '10px' }}>
+      <div>
+        <div style={{ fontSize: '14px', fontWeight: 700, color: '#16120E' }}>Document checks</div>
+        <div style={{ fontSize: '11px', color: '#9A948E' }}>Facts about the document. Not part of the prompting score.</div>
+      </div>
+
+      {flags.length > 0 && (
+        <div style={{ ...box, display: 'grid', gap: '4px' }}>
+          {flags.map((f, i) => (
+            <div key={i} style={{ fontSize: '12px', color: f.level === 'warn' ? '#B45309' : '#4A4440' }}>
+              {f.level === 'warn' ? '⚠ ' : '• '}{f.text}
+            </div>
+          ))}
+        </div>
+      )}
+
+      <div style={box}>
+        <div style={lbl}>Sections</div>
+        {sections.map(s => {
+          const st = LENGTH[s.length_status] || LENGTH.no_target
+          return (
+            <div key={s.key} style={{ marginTop: '8px', fontSize: '12px', color: '#4A4440' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', gap: '8px' }}>
+                <b style={{ color: '#16120E' }}>{s.title || 'Document'}</b>
+                <span style={{ color: st.color, fontWeight: 700, fontSize: '11px' }}>{st.label}</span>
+              </div>
+              <div>
+                {s.words} word{s.words === 1 ? '' : 's'}{s.target_words ? ` / target ${s.target_words}` : ''}
+                {' · '}coach text: <b>{pct(s.coach_match)}</b>
+                {s.coach_match_sources.length > 0 && ` (from ${s.coach_match_sources.join(', ')}'s coach)`}
+              </div>
+              {s.coach_writes > 0 && (
+                <div style={{ color: s.edited_after_coach ? '#0D9488' : '#B45309' }}>
+                  {s.coach_writes} save{s.coach_writes === 1 ? '' : 's'} with coach text ·{' '}
+                  {s.edited_after_coach ? 'reworked afterwards' : 'not edited afterwards'}
+                </div>
+              )}
+              {s.writers.length > 0 && (
+                <div style={{ color: '#9A948E' }}>{s.writers.map(w => `${w.name} +${w.chars_added} chars`).join(' · ')}</div>
+              )}
+            </div>
+          )
+        })}
+      </div>
+
+      <div style={box}>
+        <div style={lbl}>Members</div>
+        {students.map(st => (
+          <div key={st.user_id} style={{ marginTop: '6px', fontSize: '12px', color: '#4A4440' }}>
+            <b style={{ color: '#16120E' }}>{st.name}</b>{!st.on_team && ' (left the team)'}
+            <div>
+              {pct(st.share)} of the writing · {st.writes} save{st.writes === 1 ? '' : 's'}
+              {st.coach_writes > 0 && ` (${st.coach_writes} with coach text)`}
+              {' · '}{st.scored_turns} scored coach turn{st.scored_turns === 1 ? '' : 's'}
+            </div>
+          </div>
+        ))}
+        {checks.late_change_share != null && (
+          <div style={{ marginTop: '8px', fontSize: '11px', color: '#9A948E' }}>
+            {pct(checks.late_change_share)} of all edits came in the last {checks.final_minutes} minutes.
+          </div>
+        )}
+      </div>
+
+      <div style={{ fontSize: '10px', color: '#9A948E' }}>
+        Coach text counts runs of {checks.shingle_words}+ words copied word for word from a team member's coach reply. Paraphrased coach text is not caught.
+      </div>
+    </div>
+  )
+}
+
 function GradeForm({ data, setData, gradeUrl, onSaved }) {
   const [score, setScore] = useState(data.instructor_score ?? '')
   const [feedback, setFeedback] = useState(data.instructor_feedback ?? '')
@@ -55,14 +151,16 @@ function GradeForm({ data, setData, gradeUrl, onSaved }) {
       <div style={{ fontSize: '14px', fontWeight: 700, color: '#16120E' }}>Grade this submission</div>
 
       <div style={{ padding: '10px 12px', background: '#fff', border: '1px solid #EFE8DF', borderRadius: '9px' }}>
-        <div style={lbl}>AI team score</div>
+        <div style={lbl}>Prompting score (AI)</div>
         <div style={{ fontSize: '20px', fontWeight: 700, color: scoreColor(data.ai_score) }}>{fmtScore(data.ai_score)}</div>
         <div style={{ fontSize: '11px', color: '#9A948E' }}>
           {data.ai_score_range
             ? `Members ranged ${fmtScore(data.ai_score_range.min)}–${fmtScore(data.ai_score_range.max)}.`
-            : 'PEI averaged over the session.'} Kept on record whatever you set.
+            : 'PEI averaged over the session.'} Scores the team's prompting, not the document. Kept on record whatever you set.
         </div>
       </div>
+
+      <DocumentChecks checks={data.document_checks} />
 
       <label style={{ display: 'grid', gap: '5px' }}>
         <span style={lbl}>Your score (0–100)</span>
@@ -201,7 +299,7 @@ export default function TeamSubmissionsPanel({ classroomId, challengeId }) {
                               <span style={{ fontSize: '11px', color: '#9A948E' }}>
                                 {s.instructor_score != null
                                   ? <>yours · AI {fmtScore(s.ai_score)}</>
-                                  : 'AI score'}
+                                  : 'AI prompting score'}
                               </span>
                             </div>
                             <div style={{ fontSize: '11px', color: '#9A948E' }}>{s.word_count} word{s.word_count === 1 ? '' : 's'}{s.has_feedback ? ' · feedback given' : ''}</div>
