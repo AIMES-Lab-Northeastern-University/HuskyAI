@@ -12,8 +12,9 @@ the instructor gets document checks on every submission (length against target,
 writing share, verbatim coach text and whether it was reworked, last-minute
 edits; `backend/document_checks.py`), a live view of a running team's document,
 "End & submit" for a session nobody is finishing, a reopen for one handed in by
-mistake, and a **Handing in** setting that removes "Submit now without
-waiting". The prompting score now says how many members it covers. Still open
+mistake (a cleared grade is kept and shown again when regrading), and a
+**Handing in** setting that removes "Submit now without waiting", on by default
+for new team assignments. The prompting score now says how many members it covers. Still open
 from that review: instructors cannot read coach transcripts (needs the consent
 wording, item 1), whether a member with no scored turns should count in the
 team score (a change to item 4's definition, so the PI's), and there are no due
