@@ -4329,11 +4329,20 @@ async def instructor_reopen_session(
             elapsed = (now - gs.started_at).total_seconds() / 60
             new_limit = max(gs.time_limit_minutes, int(elapsed + body.extra_minutes + 0.999))
 
+    graded = bool(sub is not None and sub.graded_at is not None)
     previous = {"end_reason": gs.end_reason,
                 "completed_at": gs.completed_at.isoformat() if gs.completed_at else None,
                 "had_submission": sub is not None,
-                "discarded_grade": bool(sub is not None and sub.graded_at is not None),
+                "discarded_grade": graded,
                 "time_limit_minutes": gs.time_limit_minutes, "new_time_limit_minutes": new_limit}
+    if graded:
+        # The grade itself, so a mistaken reopen loses nothing: the instructor
+        # sees it again when regrading (submissions.previous_grades). Grades
+        # are not study data, so the research export leaves all three out
+        # (research_export._PAYLOAD_DROPPED_KEYS).
+        previous.update(discarded_score=sub.instructor_score,
+                        discarded_feedback=sub.instructor_feedback,
+                        discarded_graded_at=sub.graded_at.isoformat())
     if sub is not None:
         await db.delete(sub)
     await db.execute(delete(ReviewReadyMark).where(ReviewReadyMark.group_session_id == gs.id))
@@ -4348,7 +4357,8 @@ async def instructor_reopen_session(
     gs.review_started_at = None
     gs.time_limit_minutes = new_limit
     await db.commit()
-    # Exportable for the same reason as session_ended_by_instructor.
+    # Exportable for the same reason as session_ended_by_instructor; the grade
+    # it keeps is dropped from the export (research_export._PAYLOAD_DROPPED_KEYS).
     await log_event(action="session_reopened", target="artifact", actor_kind="system",
                     group_session_id=gs.id, actor_user_id=user_id,
                     classroom_id=classroom_id, challenge_id=challenge_id, payload=previous,

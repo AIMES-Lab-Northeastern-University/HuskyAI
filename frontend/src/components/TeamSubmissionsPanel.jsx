@@ -246,6 +246,19 @@ function GradeForm({ data, setData, gradeUrl, onSaved }) {
         </div>
       </div>
 
+      {data.previous_grades?.length > 0 && (
+        <div style={{ padding: '10px 12px', background: '#FFFBEB', border: '1px solid #FCD34D', borderRadius: '9px' }}>
+          <div style={lbl}>Before this was reopened</div>
+          {data.previous_grades.map((g, i) => (
+            <div key={i} style={{ marginTop: '6px', fontSize: '12px', color: '#4A4440' }}>
+              Your grade was <b style={{ color: '#16120E' }}>{fmtScore(g.score)}</b>
+              {g.reopened_at && ` (reopened ${new Date(g.reopened_at + (g.reopened_at.endsWith('Z') ? '' : 'Z')).toLocaleString()})`}
+              {g.feedback && <div style={{ whiteSpace: 'pre-wrap', color: '#6B6560', marginTop: '2px' }}>{g.feedback}</div>}
+            </div>
+          ))}
+        </div>
+      )}
+
       <DocumentChecks checks={data.document_checks} />
 
       <label style={{ display: 'grid', gap: '5px' }}>
@@ -336,7 +349,7 @@ export default function TeamSubmissionsPanel({ classroomId, challengeId }) {
 
   const reopen = async (t, c) => {
     const graded = c.status === 'graded'
-    if (!window.confirm(`Reopen session ${c.session_number} for ${t.name}? The submission is withdrawn and the team can edit again.${graded ? ' Your grade and feedback will be deleted.' : ''}`)) return
+    if (!window.confirm(`Reopen session ${c.session_number} for ${t.name}? The submission is withdrawn and the team can edit again.${graded ? ' Your grade and feedback are cleared, but kept on record: you will see them again when you regrade.' : ''}`)) return
     setBusyCell(`${t.id}:${c.session_number}`); setActionMsg(null)
     const send = (extra) => fetch(`${sessionUrl(t.id, c.session_number)}/reopen`, {
       method: 'POST', headers: { 'Content-Type': 'application/json', ...authHeaders() },

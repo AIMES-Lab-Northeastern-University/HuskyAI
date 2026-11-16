@@ -97,6 +97,26 @@ def test_a_graded_submission_is_reopened_only_when_the_grade_may_be_discarded(ru
     r = client.post(f"{base}/reopen", json={"discard_grade": True}, headers=_h(inst))
     assert r.status_code == 200 and r.json()["discarded_grade"] is True
 
+    # Nothing is lost: the event keeps the grade, and regrading shows it.
+    (ev,) = asyncio.run(_events(team, "session_reopened"))
+    assert ev.payload["discarded_score"] == 70.0 and ev.payload["discarded_feedback"] == "ok"
+    client.post(f"/groups/{team}/sessions/1/end", headers=_h(students[0]))
+    sid = _cell(client, room, ch, inst)["submission"]["id"]
+    d = client.get(f"/classrooms/{room}/challenges/{ch}/submissions/{sid}", headers=_h(inst)).json()
+    (prev,) = d["previous_grades"]
+    assert prev["score"] == 70.0 and prev["feedback"] == "ok"
+    assert d["instructor_score"] is None  # the new submission starts ungraded
+    # Students never see it.
+    mine = client.get(f"/groups/{team}/sessions/1/submission", headers=_h(students[0])).json()
+    assert "previous_grades" not in mine
+
+    # The consented research export shows the intervention, but no grade.
+    r = client.get(f"/research/sessions/{ev.group_session_id}/export", headers=_h(inst))
+    assert r.status_code == 200, r.text
+    (exported,) = [e for e in r.json()["events"] if e["action"] == "session_reopened"]
+    assert exported["payload"]["discarded_grade"] is True
+    assert not {"discarded_score", "discarded_feedback", "discarded_graded_at"} & set(exported["payload"])
+
 
 def test_a_timed_session_past_its_deadline_needs_extra_minutes_to_reopen(running):
     client, room, ch, team, inst, students, base = running

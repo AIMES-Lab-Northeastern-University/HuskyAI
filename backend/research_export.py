@@ -73,6 +73,10 @@ def _asg(assignment_id: str | None) -> str | None:
 # `actor: anon-7f3a91`, so joins survive de-identification.
 _PAYLOAD_USER_KEYS = frozenset({"author", "reviewer", "from_reviewer", "to_reviewer"})
 _PAYLOAD_ASSIGNMENT_KEYS = frozenset({"replaces"})
+# Payload keys never exported: the grade kept when a graded submission is
+# reopened. Grades are not study data (the bundle carries none elsewhere), and
+# the feedback is the instructor's own unscrubbed free text.
+_PAYLOAD_DROPPED_KEYS = frozenset({"discarded_score", "discarded_feedback", "discarded_graded_at"})
 
 
 def _anon_payload(payload: dict | None, known_ids: set[str]) -> dict | None:
@@ -86,6 +90,8 @@ def _anon_payload(payload: dict | None, known_ids: set[str]) -> dict | None:
         return payload
     out = {}
     for k, v in payload.items():
+        if k in _PAYLOAD_DROPPED_KEYS:
+            continue
         if k in _PAYLOAD_USER_KEYS and isinstance(v, str):
             out[k] = _anon(v)
         elif k in _PAYLOAD_ASSIGNMENT_KEYS and isinstance(v, str):

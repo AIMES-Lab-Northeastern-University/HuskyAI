@@ -39,6 +39,7 @@ from database import (
     GroupChallenge,
     GroupMember,
     GroupSession,
+    StudyEvent,
     TeamSubmission,
     User,
 )
@@ -211,6 +212,23 @@ def final_score(sub: TeamSubmission) -> float | None:
 # Payloads
 # ---------------------------------------------------------------------------
 
+async def previous_grades(db, group_session_id: str) -> list[dict]:
+    """Grades discarded by reopening this session, oldest first, from the
+    session_reopened events that kept them. Instructor-only."""
+    rows = (await db.execute(
+        select(StudyEvent.payload, StudyEvent.server_ts).where(
+            StudyEvent.group_session_id == group_session_id,
+            StudyEvent.action == "session_reopened",
+        ).order_by(StudyEvent.seq)
+    )).all()
+    return [
+        {"score": p.get("discarded_score"), "feedback": p.get("discarded_feedback"),
+         "graded_at": p.get("discarded_graded_at"),
+         "reopened_at": ts.isoformat() if ts else None}
+        for p, ts in rows if (p or {}).get("discarded_grade")
+    ]
+
+
 def _session_title(ch: Challenge | None, n: int) -> str | None:
     try:
         return (ch.sessions_data or [])[n - 1].get("title") or None
@@ -317,6 +335,7 @@ async def _detail(db, sub: TeamSubmission, *, for_instructor: bool, viewer_id: s
         ],
     }
     if for_instructor:
+        out["previous_grades"] = await previous_grades(db, sub.group_session_id)
         out["per_student"] = sorted(
             ({"user_id": uid, "name": v.get("name") or names.get(uid, "Former member"),
               "avg_pei": v.get("avg_pei"), "turns": v.get("turns", 0)}
