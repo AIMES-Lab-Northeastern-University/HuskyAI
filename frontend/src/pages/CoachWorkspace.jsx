@@ -1253,6 +1253,7 @@ export default function CoachWorkspace() {
           <span className="text-[13px] font-bold text-[#0D9488]">
             {endInfo?.reason === 'timer_expired' ? 'Time is up — session ended.'
               : endInfo?.reason === 'team_ready' ? 'Everyone marked the document ready — submitted.'
+              : endInfo?.reason === 'instructor' ? `Your instructor ended the session${endInfo.byName ? ` (${endInfo.byName})` : ''} — the document was submitted.`
               : endInfo?.byName ? `Session ended by ${endInfo.byName}.`
               : 'Session ended.'}
           </span>

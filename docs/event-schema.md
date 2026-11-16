@@ -1,6 +1,6 @@
 # Study event schema
 
-**Schema version: 1.2.0** — echoed as `schema_version` in API responses. Any
+**Schema version: 1.3.0** — echoed as `schema_version` in API responses. Any
 change to a field's meaning is a version bump, not a silent edit.
 
 Changes since 1.0.0 (all additive): the `group_chat.message` action, the
@@ -9,6 +9,9 @@ Changes since 1.0.0 (all additive): the `group_chat.message` action, the
 Changes in 1.2.0 (additive): `group_chat.message` events for a message that
 carried files add `attachments`, `attachment_bytes` and `attachment_types`.
 Text-only messages log exactly as in 1.1.0.
+
+Changes in 1.3.0 (additive): two `system` events on `target = artifact` for an
+instructor's intervention, `session_ended_by_instructor` and `session_reopened`.
 
 One table, `study_events`, holds every action in a collaborative-study session
 in a single total order. It is append-only. Nothing in it is ever updated or
@@ -68,6 +71,8 @@ Three properties follow, and they are structural rather than conventional:
 | `section_expand` | A person expands one section. **The finest-grained read, and the one that makes "did they look at Sam's step 2?" answerable.** | `section_key` | permanent |
 | `dwell` | Time a section was expanded. | `section_key`, `duration_ms` | **may be downsampled or expired** |
 | `read_by_coach` | The artifact was injected into a student's coach prompt. `actor_kind = coach`, attributed to that student. Never merged into human opens. | `section_keys` | permanent |
+| `session_ended_by_instructor` | Since 1.3.0. The instructor ended the session from Submissions (`end_reason = instructor`). `actor_kind = system`, `actor_user_id` is the instructor. | — | permanent |
+| `session_reopened` | Since 1.3.0. The instructor reopened an ended session: its submission was withdrawn and the team could write again. Everything the reopen cleared on the session row is kept here. `actor_kind = system`, `actor_user_id` is the instructor. | `end_reason`, `completed_at`, `had_submission`, `discarded_grade`, `time_limit_minutes`, `new_time_limit_minutes` | permanent |
 
 ### `target = coach`
 

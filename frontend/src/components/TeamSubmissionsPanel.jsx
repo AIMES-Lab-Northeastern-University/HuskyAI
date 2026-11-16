@@ -1,12 +1,15 @@
 import { useCallback, useEffect, useState } from 'react'
 import { API_URL, authHeaders, readApiError } from '../lib/api'
-import { SubmissionModal, downloadAuthed, fmtScore, scoreColor } from './TeamSubmission'
+import ReactMarkdown from 'react-markdown'
+import remarkGfm from 'remark-gfm'
+import { SubmissionModal, downloadAuthed, fmtScore, keepLineBreaks, scoreColor } from './TeamSubmission'
 
 /**
  * Instructor view of what every team handed in for a group assignment: one row
  * per team, one cell per session. A cell opens the team's document with a
  * grading form beside it. The final score is the instructor's grade only; the
  * AI's prompting score stays visible beside it but never stands in for it.
+ * A running session can be read live or ended, and a handed-in one reopened.
  */
 
 const STATUS = {
@@ -112,6 +115,85 @@ function DocumentChecks({ checks }) {
   )
 }
 
+/**
+ * A running team's document as it stands now, with the same checks a
+ * submission gets. Read-only, and not recorded as a read in the study log.
+ */
+function LiveDocumentModal({ url, title, onClose }) {
+  const [data, setData] = useState(null)
+  const [err, setErr] = useState('')
+  const load = useCallback(async () => {
+    try {
+      const r = await fetch(url, { headers: authHeaders() })
+      if (!r.ok) throw new Error(await readApiError(r, 'Could not load the document'))
+      setData(await r.json()); setErr('')
+    } catch (e) { setErr(String(e.message || e)) }
+  }, [url])
+  useEffect(() => { load() }, [load])
+  useEffect(() => {
+    const onKey = e => { if (e.key === 'Escape') onClose() }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [onClose])
+
+  const deadline = data?.deadline ? new Date(data.deadline) : null
+  const review = data?.review
+  return (
+    <div role="dialog" aria-modal="true" aria-label="Live team document" onClick={onClose}
+         className="fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-4" style={{ background: 'rgba(22,18,14,0.45)' }}>
+      <div onClick={e => e.stopPropagation()} className="bg-[#FDFCFB] rounded-[14px] flex flex-col w-full overflow-hidden"
+           style={{ maxWidth: '1180px', height: 'min(90vh, 1000px)', border: '1.5px solid #E7E0D8' }}>
+        <div className="flex items-center gap-2 px-4 py-3 border-b border-[#E7E0D8] flex-shrink-0" style={{ borderBottomWidth: '1.5px' }}>
+          <span className="text-[14px] font-semibold text-[#16120E] truncate min-w-0">{title}</span>
+          <button type="button" onClick={load}
+                  className="ml-auto px-3 py-1.5 text-[12px] font-bold text-[#4A4440] bg-[#F7F3EE] border border-[#E7E0D8] rounded-[8px] cursor-pointer flex-shrink-0">
+            Refresh
+          </button>
+          <button type="button" onClick={onClose} aria-label="Close"
+                  className="px-3 py-1.5 text-[12px] font-bold text-white bg-[#C8102E] rounded-[8px] border-0 cursor-pointer flex-shrink-0">
+            Close
+          </button>
+        </div>
+        <div className="flex-1 min-h-0 flex flex-col md:flex-row overflow-auto md:overflow-hidden">
+          <div className="md:flex-1 md:min-w-0 md:overflow-auto bg-white">
+            {!data && !err && <div className="p-6 text-[13px] text-[#9A948E]">Loading…</div>}
+            {err && <div className="p-6 text-[13px] text-[#C8102E]">{err}</div>}
+            {data && (
+              <article className="max-w-[760px] mx-auto px-6 py-6">
+                <div className="text-[11px] font-bold text-[#1D4ED8] uppercase tracking-[0.8px]">
+                  {data.status === 'completed' ? 'Session has ended' : 'In progress · live view'}
+                </div>
+                <div className="text-[12px] text-[#6B6560] mt-1 space-y-0.5">
+                  <div>{data.members.join(', ')}</div>
+                  {deadline && <div>Time limit ends {deadline.toLocaleString()}</div>}
+                  {review?.started_at && (
+                    <div>Final review open: {review.ready_user_ids.length} of {review.required.length} marked ready</div>
+                  )}
+                </div>
+                <hr className="my-5 border-0 border-t border-[#E7E0D8]" />
+                {data.sections.map(s => (
+                  <section key={s.key} className="mb-6">
+                    {s.title && <h2 className="text-[17px] font-bold text-[#16120E]">{s.title}</h2>}
+                    {s.writers?.length > 0 && <div className="text-[11px] italic text-[#9A948E] mb-1">Written by {s.writers.join(', ')}</div>}
+                    {(s.content || '').trim()
+                      ? <div className="prose-chat text-[14px] text-[#16120E] leading-relaxed"><ReactMarkdown remarkPlugins={[remarkGfm]}>{keepLineBreaks(s.content)}</ReactMarkdown></div>
+                      : <div className="text-[13px] italic text-[#B5AFA8]">(empty so far)</div>}
+                  </section>
+                ))}
+              </article>
+            )}
+          </div>
+          {data && (
+            <div className="md:w-[340px] flex-shrink-0 md:overflow-auto border-t md:border-t-0 md:border-l border-[#E7E0D8] bg-[#FBF9F6]" style={{ padding: '18px' }}>
+              <DocumentChecks checks={data.document_checks} />
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  )
+}
+
 function GradeForm({ data, setData, gradeUrl, onSaved }) {
   const [score, setScore] = useState(data.instructor_score ?? '')
   const [feedback, setFeedback] = useState(data.instructor_feedback ?? '')
@@ -211,6 +293,9 @@ export default function TeamSubmissionsPanel({ classroomId, challengeId }) {
   const [zipBusy, setZipBusy] = useState(false)
   const [zipErr, setZipErr] = useState('')
   const [onlyUngraded, setOnlyUngraded] = useState(false)
+  const [live, setLive] = useState(null)  // { teamId, teamName, n }
+  const [busyCell, setBusyCell] = useState(null)
+  const [actionMsg, setActionMsg] = useState(null)
 
   const base = `${API_URL}/classrooms/${classroomId}/challenges/${challengeId}`
 
@@ -232,6 +317,47 @@ export default function TeamSubmissionsPanel({ classroomId, challengeId }) {
     setZipBusy(true)
     setZipErr('')
     try { await downloadAuthed(`${base}/submissions-zip`, 'submissions.zip') } catch (e) { setZipErr(String(e.message || e)) } finally { setZipBusy(false) }
+  }
+
+  const sessionUrl = (teamId, n) => `${base}/teams/${teamId}/sessions/${n}`
+
+  const endSession = async (t, c) => {
+    if (!window.confirm(`End session ${c.session_number} for ${t.name} now? Their document is submitted as it stands and everyone on the team is disconnected.`)) return
+    setBusyCell(`${t.id}:${c.session_number}`); setActionMsg(null)
+    try {
+      const r = await fetch(`${sessionUrl(t.id, c.session_number)}/end`, { method: 'POST', headers: authHeaders() })
+      if (!r.ok) throw new Error(await readApiError(r, 'Could not end the session'))
+      setActionMsg({ error: false, text: `${t.name}: session ${c.session_number} ended and submitted.` })
+      await load()
+    } catch (e) {
+      setActionMsg({ error: true, text: String(e.message || e) })
+    } finally { setBusyCell(null) }
+  }
+
+  const reopen = async (t, c) => {
+    const graded = c.status === 'graded'
+    if (!window.confirm(`Reopen session ${c.session_number} for ${t.name}? The submission is withdrawn and the team can edit again.${graded ? ' Your grade and feedback will be deleted.' : ''}`)) return
+    setBusyCell(`${t.id}:${c.session_number}`); setActionMsg(null)
+    const send = (extra) => fetch(`${sessionUrl(t.id, c.session_number)}/reopen`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json', ...authHeaders() },
+      body: JSON.stringify({ discard_grade: graded, ...(extra ? { extra_minutes: extra } : {}) }),
+    })
+    try {
+      let r = await send(null)
+      if (r.status === 422) {
+        // A timed session past its deadline needs extra time, or it ends again at once.
+        const m = window.prompt('This session was timed and its time is up. How many more minutes should the team get?', '15')
+        if (m == null) return
+        const n = Math.round(Number(m))
+        if (!Number.isFinite(n) || n < 1 || n > 600) throw new Error('Enter between 1 and 600 minutes.')
+        r = await send(n)
+      }
+      if (!r.ok) throw new Error(await readApiError(r, 'Could not reopen the session'))
+      setActionMsg({ error: false, text: `${t.name}: session ${c.session_number} reopened. Students reload the workspace to continue.` })
+      await load()
+    } catch (e) {
+      setActionMsg({ error: true, text: String(e.message || e) })
+    } finally { setBusyCell(null) }
   }
 
   if (err) return <div style={{ fontSize: '13px', color: '#C8102E', marginTop: '10px' }}>{err}</div>
@@ -264,6 +390,7 @@ export default function TeamSubmissionsPanel({ classroomId, challengeId }) {
         </div>
       </div>
       {zipErr && <div style={{ fontSize: '12px', color: '#C8102E', marginTop: '6px' }}>{zipErr}</div>}
+      {actionMsg && <div role="status" style={{ fontSize: '12px', color: actionMsg.error ? '#C8102E' : '#0D9488', marginTop: '6px' }}>{actionMsg.text}</div>}
 
       {teams.length === 0 ? (
         <div style={{ fontSize: '13px', color: '#9A948E', marginTop: '10px' }}>No teams yet. Create them under Manage teams.</div>
@@ -309,7 +436,23 @@ export default function TeamSubmissionsPanel({ classroomId, challengeId }) {
                                     style={{ ...btn, marginTop: '6px', borderColor: '#C8102E', color: '#C8102E' }}>
                               {c.status === 'graded' ? 'View / edit grade' : 'Open & grade'}
                             </button>
+                            <button type="button" onClick={() => reopen(t, c)} disabled={busyCell === `${t.id}:${c.session_number}`}
+                                    style={{ ...btn, marginTop: '6px', marginLeft: '6px' }}>
+                              Reopen
+                            </button>
                           </>
+                        )}
+                        {c.status === 'in_progress' && (
+                          <div style={{ marginTop: '6px', display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
+                            <button type="button" onClick={() => setLive({ teamId: t.id, teamName: t.name, n: c.session_number })}
+                                    style={{ ...btn, borderColor: '#1D4ED8', color: '#1D4ED8' }}>
+                              View live document
+                            </button>
+                            <button type="button" onClick={() => endSession(t, c)} disabled={busyCell === `${t.id}:${c.session_number}`}
+                                    style={btn}>
+                              End &amp; submit
+                            </button>
+                          </div>
                         )}
                       </td>
                     )
@@ -319,6 +462,11 @@ export default function TeamSubmissionsPanel({ classroomId, challengeId }) {
             </tbody>
           </table>
         </div>
+      )}
+
+      {live && (
+        <LiveDocumentModal url={`${sessionUrl(live.teamId, live.n)}/document`} title={`${live.teamName} · Session ${live.n} (live)`}
+                           onClose={() => setLive(null)} />
       )}
 
       {open && (

@@ -60,7 +60,7 @@ export function SubmissionDocument({ data }) {
   const graded = data.instructor_score != null
   const submitted = data.submitted_at ? new Date(data.submitted_at + (data.submitted_at.endsWith('Z') ? '' : 'Z')) : null
   const ended = { timer_expired: 'time ran out', manual: 'ended by the team',
-                  team_ready: 'everyone marked it ready' }[data.end_reason]
+                  team_ready: 'everyone marked it ready', instructor: 'ended by the instructor' }[data.end_reason]
   const cov = data.ai_score_covers
   const partial = cov && cov.members > 0 && cov.scored < cov.members
   const empty = !(data.sections || []).some(s => (s.content || '').trim())

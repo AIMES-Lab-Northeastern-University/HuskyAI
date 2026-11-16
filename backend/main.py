@@ -15,7 +15,7 @@ from pathlib import Path
 from dotenv import load_dotenv
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect, Query, Depends, HTTPException, Response
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from google import genai
 from google.genai import types
 import openai
@@ -24,7 +24,7 @@ from session_analysis import analyze_session
 from sqlalchemy import select, update, delete, func
 from sqlalchemy.exc import IntegrityError
 
-from database import init_db, startup_lock, lock_for_create, AsyncSessionLocal, Conversation, Message, Attachment, EvalResult, Challenge, UserChallengeSession, User, GroupChallenge, GroupMember, GroupSession, ClassroomChallenge, GroupChatMessage, Classroom, ClassroomMembership, GroupChatAttachment, ReviewReadyMark
+from database import init_db, startup_lock, lock_for_create, AsyncSessionLocal, Conversation, Message, Attachment, EvalResult, Challenge, UserChallengeSession, User, GroupChallenge, GroupMember, GroupSession, ClassroomChallenge, GroupChatMessage, Classroom, ClassroomMembership, GroupChatAttachment, ReviewReadyMark, TeamSubmission
 from group_room import RedisUnavailable, rooms
 from events import log_event
 import artifacts
@@ -37,13 +37,18 @@ from submissions import (
     team_router as submissions_team_router,
     record_submission,
     refresh_ai_score,
+    _section_writers,
 )
+from document_checks import document_checks
+from groups import _members_payload
+from challenges import _assert_user_manages_classroom
+from types import SimpleNamespace
 from rate_limit import close_rate_limit_clients
 from study_policy import resolve_for_group_session
 
 # Version of the study event schema (docs/event-schema.md). Echoed in research
 # responses so an exported dataset is interpretable against a fixed spec.
-STUDY_SCHEMA_VERSION = "1.2.0"
+STUDY_SCHEMA_VERSION = "1.3.0"
 from auth import router as auth_router, resolve_token_user_id, pwd_context
 from challenges import router as challenges_router, seed_challenges, get_current_user, get_db
 from classrooms import router as classrooms_router, seed_demo_classroom, seed_pilot_classroom
@@ -4189,6 +4194,162 @@ async def _requires_all_ready(db, gs) -> bool:
         )
     )).scalar_one_or_none()
     return bool(flag)
+
+
+# ---- Instructor control of a team session -------------------------------------
+# Routes under the section, like the team manager's: the instructor can read a
+# running team's document, end a session nobody is going to finish, and reopen
+# one that was handed in by mistake. Ending and reopening are written to the
+# study event log as system events, so the record shows the intervention.
+
+
+async def _instructor_team_session(db, classroom_id: str, challenge_id: str, team_id: str,
+                                   session_num: int, user_id: str):
+    await _assert_user_manages_classroom(db, user_id, classroom_id)
+    team = await db.get(GroupChallenge, team_id)
+    if team is None or team.classroom_id != classroom_id or team.challenge_id != challenge_id:
+        raise HTTPException(status_code=404, detail="Team not found in this section/challenge")
+    gs = (await db.execute(
+        select(GroupSession).where(GroupSession.group_id == team_id,
+                                   GroupSession.session_number == session_num)
+    )).scalar_one_or_none()
+    if gs is None:
+        raise HTTPException(status_code=404, detail="This team has not started that session")
+    return team, gs
+
+
+@app.get("/classrooms/{classroom_id}/challenges/{challenge_id}/teams/{team_id}/sessions/{session_num}/document")
+async def instructor_live_document(
+    classroom_id: str, challenge_id: str, team_id: str, session_num: int,
+    user_id: str = Depends(get_current_user),
+    db=Depends(get_db),
+):
+    """The team's document as it stands now, with the same document checks a
+    submission gets. Read-only. Not logged as a read: the event log records what
+    the team's members looked at, and the instructor is not one of them."""
+    team, gs = await _instructor_team_session(db, classroom_id, challenge_id, team_id, session_num, user_id)
+    snap = await artifacts.snapshot(gs.id) or {"sections": []}
+    sections = [{"key": s["key"], "title": s["title"], "content": s["content"]}
+                for s in snap.get("sections", [])]
+    private = await _private_coach_conversations(db, gs.id)
+    per_student = (await _coach_session_summary(db, gs, private))[0]["per_student"] if private else {}
+    members = await _members_payload(db, team.id)
+    writers = await _section_writers(db, gs.id)
+    ids = {m["user_id"] for m in members} | {uid for ws in writers.values() for uid in ws}
+    names = {u.id: u.name for u in (await db.execute(select(User).where(User.id.in_(ids)))).scalars().all()} if ids else {}
+    live = SimpleNamespace(challenge_id=gs.challenge_id, session_number=gs.session_number,
+                           group_session_id=gs.id, sections=sections, submitted_at=None)
+    try:
+        checks = await document_checks(db, live, members=members, per_student=per_student, names=names)
+    except Exception:
+        log.exception("document checks failed for live session %s", gs.id)
+        checks = None
+    deadline = _group_deadline(gs)
+    return {
+        "group_session_id": gs.id,
+        "status": gs.status,
+        "end_reason": gs.end_reason,
+        "started_at": gs.started_at.isoformat() + "Z" if gs.started_at else None,
+        "deadline": deadline.isoformat() + "Z" if deadline else None,
+        "review": await _review_state(db, gs) if private else None,
+        "members": [m["name"] for m in members],
+        "sections": [{**s, "writers": [names.get(uid, "Former member") for uid in writers.get(s["key"], [])]}
+                     for s in sections],
+        "document_checks": checks,
+    }
+
+
+@app.post("/classrooms/{classroom_id}/challenges/{challenge_id}/teams/{team_id}/sessions/{session_num}/end")
+async def instructor_end_session(
+    classroom_id: str, challenge_id: str, team_id: str, session_num: int,
+    user_id: str = Depends(get_current_user),
+    db=Depends(get_db),
+):
+    """End a running team session and hand its document in, as if the team had.
+    For a team that has stopped working, or an untimed session nobody ends."""
+    team, gs = await _instructor_team_session(db, classroom_id, challenge_id, team_id, session_num, user_id)
+    if gs.status == "completed":
+        raise HTTPException(status_code=409, detail="This session has already ended")
+    private = await _private_coach_conversations(db, gs.id)
+    if not private:
+        raise HTTPException(status_code=409, detail="Nobody on this team has opened the session yet")
+    me = await db.get(User, user_id)
+    summary = await _end_coach_session(db, gs, private, end_reason="instructor",
+                                       ended_by=(user_id, me.name if me else "Your instructor"))
+    if gs.end_reason == "instructor":
+        await log_event(action="session_ended_by_instructor", target="artifact", actor_kind="system",
+                        group_session_id=gs.id, actor_user_id=user_id,
+                        classroom_id=classroom_id, challenge_id=challenge_id)
+    return summary
+
+
+class ReopenBody(BaseModel):
+    # Minutes the team gets from now, for a timed session. Required when its
+    # deadline has passed, or the session would end again on the next connect.
+    extra_minutes: int | None = Field(None, ge=1, le=600)
+    # Reopening deletes the submission; a graded one only with this set.
+    discard_grade: bool = False
+
+
+@app.post("/classrooms/{classroom_id}/challenges/{challenge_id}/teams/{team_id}/sessions/{session_num}/reopen")
+async def instructor_reopen_session(
+    classroom_id: str, challenge_id: str, team_id: str, session_num: int,
+    body: ReopenBody,
+    user_id: str = Depends(get_current_user),
+    db=Depends(get_db),
+):
+    """Undo a hand-in: the session runs again with the document as it was, the
+    submission is withdrawn (it is recorded afresh at the next end), and every
+    ready mark is cleared. The document's revision history and the event log
+    are untouched; the reopen itself is logged with what it undid."""
+    team, gs = await _instructor_team_session(db, classroom_id, challenge_id, team_id, session_num, user_id)
+    if gs.status != "completed":
+        raise HTTPException(status_code=409, detail="This session is still running")
+    if not await _private_coach_conversations(db, gs.id):
+        raise HTTPException(status_code=409, detail="Only private-coach team sessions can be reopened")
+    sub = (await db.execute(
+        select(TeamSubmission).where(TeamSubmission.group_session_id == gs.id)
+    )).scalar_one_or_none()
+    if sub is not None and sub.graded_at is not None and not body.discard_grade:
+        raise HTTPException(status_code=409,
+                            detail="This submission has been graded. Reopening it discards the grade and feedback.")
+
+    now = datetime.utcnow()
+    new_limit = gs.time_limit_minutes
+    if gs.time_limit_minutes and gs.started_at:
+        deadline = _group_deadline(gs)
+        if body.extra_minutes is None and deadline <= now:
+            raise HTTPException(status_code=422,
+                                detail="The time limit has passed. Give the team extra minutes to reopen it.")
+        if body.extra_minutes is not None:
+            elapsed = (now - gs.started_at).total_seconds() / 60
+            new_limit = max(gs.time_limit_minutes, int(elapsed + body.extra_minutes + 0.999))
+
+    previous = {"end_reason": gs.end_reason,
+                "completed_at": gs.completed_at.isoformat() if gs.completed_at else None,
+                "had_submission": sub is not None,
+                "discarded_grade": bool(sub is not None and sub.graded_at is not None),
+                "time_limit_minutes": gs.time_limit_minutes, "new_time_limit_minutes": new_limit}
+    if sub is not None:
+        await db.delete(sub)
+    await db.execute(delete(ReviewReadyMark).where(ReviewReadyMark.group_session_id == gs.id))
+    await db.execute(
+        update(Conversation).where(Conversation.group_session_id == gs.id,
+                                   Conversation.kind == "coach_private")
+        .values(ended_at=None).execution_options(synchronize_session=False)
+    )
+    gs.status = "in_progress"
+    gs.completed_at = None
+    gs.end_reason = None
+    gs.review_started_at = None
+    gs.time_limit_minutes = new_limit
+    await db.commit()
+    await log_event(action="session_reopened", target="artifact", actor_kind="system",
+                    group_session_id=gs.id, actor_user_id=user_id,
+                    classroom_id=classroom_id, challenge_id=challenge_id, payload=previous)
+    deadline = _group_deadline(gs)
+    return {"status": gs.status, "deadline": deadline.isoformat() + "Z" if deadline else None,
+            "discarded_grade": previous["discarded_grade"]}
 
 
 async def _team_chat_attachment_or_403(db, group_id: str, attachment_id: str, user_id: str):
