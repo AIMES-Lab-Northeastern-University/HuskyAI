@@ -57,7 +57,8 @@ def test_ending_a_session_hands_the_document_in(submitted):
     (cell,) = t["sessions"]
     assert cell["status"] == "submitted"
     sub = cell["submission"]
-    assert sub["ai_score"] == 60.0 and sub["final_score"] == 60.0
+    # Ungraded: the prompting score is shown, but there is no final score.
+    assert sub["ai_score"] == 60.0 and sub["final_score"] is None
     assert sub["instructor_score"] is None and sub["word_count"] > 0
 
     d = client.get(f"/classrooms/{room}/challenges/{ch}/submissions/{sub['id']}", headers=_h(inst)).json()
@@ -66,7 +67,7 @@ def test_ending_a_session_hands_the_document_in(submitted):
     assert {p["name"] for p in d["per_student"]} == {"Stu0", "Stu1"}
 
 
-def test_the_instructor_score_replaces_the_ai_score_and_can_be_cleared(submitted):
+def test_the_final_score_is_the_instructors_grade_and_can_be_cleared(submitted):
     client, room, ch, team, inst, students = submitted
     sid = _list(client, room, ch, inst)["teams"][0]["sessions"][0]["submission"]["id"]
     url = f"/classrooms/{room}/challenges/{ch}/submissions/{sid}/grade"
@@ -84,7 +85,8 @@ def test_the_instructor_score_replaces_the_ai_score_and_can_be_cleared(submitted
     assert "per_student" not in mine
 
     d = client.put(url, json={"score": None, "feedback": ""}, headers=_h(inst)).json()
-    assert d["final_score"] == 60.0 and not d["graded"]
+    # Clearing the grade never falls back to the prompting score.
+    assert d["final_score"] is None and d["ai_score"] == 60.0 and not d["graded"]
 
 
 def test_only_the_sections_instructor_can_grade_or_list(submitted):

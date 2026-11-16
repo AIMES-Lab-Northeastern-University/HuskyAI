@@ -5,8 +5,8 @@ import { SubmissionModal, downloadAuthed, fmtScore, scoreColor } from './TeamSub
 /**
  * Instructor view of what every team handed in for a group assignment: one row
  * per team, one cell per session. A cell opens the team's document with a
- * grading form beside it; the instructor's score replaces the AI's as the
- * final score, and the AI's stays visible next to it.
+ * grading form beside it. The final score is the instructor's grade only; the
+ * AI's prompting score stays visible beside it but never stands in for it.
  */
 
 const STATUS = {
@@ -156,7 +156,11 @@ function GradeForm({ data, setData, gradeUrl, onSaved }) {
         <div style={{ fontSize: '11px', color: '#9A948E' }}>
           {data.ai_score_range
             ? `Members ranged ${fmtScore(data.ai_score_range.min)}–${fmtScore(data.ai_score_range.max)}.`
-            : 'PEI averaged over the session.'} Scores the team's prompting, not the document. Kept on record whatever you set.
+            : 'PEI averaged over the session.'}
+          {data.ai_score_covers && data.ai_score_covers.scored < data.ai_score_covers.members && (
+            <b style={{ color: '#B45309' }}> Covers {data.ai_score_covers.scored} of {data.ai_score_covers.members} members: anyone with no scored coach turn is left out.</b>
+          )}
+          {' '}Scores the team's prompting, not the document. Never used as the final score.
         </div>
       </div>
 
@@ -165,10 +169,10 @@ function GradeForm({ data, setData, gradeUrl, onSaved }) {
       <label style={{ display: 'grid', gap: '5px' }}>
         <span style={lbl}>Your score (0–100)</span>
         <input type="number" min={0} max={100} step={0.5} value={score}
-               placeholder={data.ai_score != null ? `AI: ${fmtScore(data.ai_score)}` : 'e.g. 80'}
+               placeholder="e.g. 80"
                onChange={e => setScore(e.target.value)}
                style={{ fontSize: '15px', padding: '8px 10px', borderRadius: '8px', border: '1.5px solid #E7E0D8', width: '140px' }} />
-        <span style={{ fontSize: '11px', color: '#9A948E' }}>Leave empty to keep the AI's score as the final score.</span>
+        <span style={{ fontSize: '11px', color: '#9A948E' }}>This is the final score. Until you set one, the submission shows as not graded.</span>
       </label>
 
       <label style={{ display: 'grid', gap: '5px' }}>
@@ -186,15 +190,15 @@ function GradeForm({ data, setData, gradeUrl, onSaved }) {
         {data.instructor_score != null && (
           <button type="button" disabled={busy} onClick={() => save(null)}
                   style={{ padding: '8px 12px', borderRadius: '8px', border: '1.5px solid #E7E0D8', background: 'transparent', color: '#4A4440', fontSize: '12px', fontWeight: 600, cursor: busy ? 'default' : 'pointer' }}>
-            Use AI score instead
+            Clear score
           </button>
         )}
       </div>
       {msg && <div style={{ fontSize: '12px', color: msg.error ? '#C8102E' : '#0D9488' }}>{msg.text}</div>}
 
       <div style={{ fontSize: '12px', color: '#4A4440', borderTop: '1px solid #EFE8DF', paddingTop: '10px' }}>
-        Final score: <b style={{ color: scoreColor(data.final_score) }}>{fmtScore(data.final_score)}</b>
-        {data.instructor_score != null ? " (yours)" : data.final_score != null ? " (AI's)" : ''}
+        Final score: <b style={{ color: '#16120E' }}>{fmtScore(data.final_score)}</b>
+        {data.final_score != null ? ' (your grade)' : ' (not graded yet)'}
       </div>
     </div>
   )
@@ -295,12 +299,10 @@ export default function TeamSubmissionsPanel({ classroomId, challengeId }) {
                         {s && (
                           <>
                             <div style={{ marginTop: '6px', display: 'flex', alignItems: 'baseline', gap: '6px' }}>
-                              <span style={{ fontSize: '18px', fontWeight: 700, color: scoreColor(s.final_score) }}>{fmtScore(s.final_score)}</span>
-                              <span style={{ fontSize: '11px', color: '#9A948E' }}>
-                                {s.instructor_score != null
-                                  ? <>yours · AI {fmtScore(s.ai_score)}</>
-                                  : 'AI prompting score'}
-                              </span>
+                              {s.final_score != null
+                                ? <span style={{ fontSize: '18px', fontWeight: 700, color: '#16120E' }}>{fmtScore(s.final_score)}</span>
+                                : <span style={{ fontSize: '13px', fontWeight: 700, color: '#9A948E' }}>Not graded</span>}
+                              <span style={{ fontSize: '11px', color: '#9A948E' }}>prompting {fmtScore(s.ai_score)}</span>
                             </div>
                             <div style={{ fontSize: '11px', color: '#9A948E' }}>{s.word_count} word{s.word_count === 1 ? '' : 's'}{s.has_feedback ? ' · feedback given' : ''}</div>
                             <button type="button" onClick={() => setOpen(s.id)}

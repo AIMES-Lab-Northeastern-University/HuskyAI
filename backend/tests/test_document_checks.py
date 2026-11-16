@@ -128,7 +128,9 @@ def test_a_member_who_wrote_nothing_is_flagged(checked):
 
 def test_the_checks_leave_the_prompting_score_alone(checked):
     _, _, _, d = checked
-    assert d["ai_score"] == 60.0 and d["final_score"] == 60.0
+    assert d["ai_score"] == 60.0 and d["final_score"] is None
+    # Two of the three members took a scored coach turn.
+    assert d["ai_score_covers"] == {"scored": 2, "members": 3}
 
 
 def test_students_do_not_get_the_document_checks(checked):

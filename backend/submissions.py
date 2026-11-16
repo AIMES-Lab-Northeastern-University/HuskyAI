@@ -4,9 +4,10 @@ When a session ends, by whatever path (a member pressing End, the timer, the
 lazy expiry check), record_submission freezes the team's shared document as it
 stood, together with the AI's team score. The instructor sees every team's
 submission for an assignment side by side, opens the document, downloads it as
-a PDF, and can set their own score and feedback. The AI score is kept beside
-the instructor's, never overwritten; the score that counts is the instructor's
-when set, else the AI's.
+a PDF, and can set their own score and feedback. The AI score is a prompting
+score (PEI), kept beside the instructor's and never overwritten. It is never the
+final score: the final score is the instructor's grade, and an ungraded
+submission has none, because a prompting score says nothing about the document.
 
 Also home to the team-score definition (coach_session_summary), which main.py
 uses for the end-of-session frame, so a submission's AI score and the figure
@@ -201,7 +202,9 @@ async def refresh_ai_score(db, gs: GroupSession) -> None:
 
 
 def final_score(sub: TeamSubmission) -> float | None:
-    return sub.instructor_score if sub.instructor_score is not None else sub.ai_score
+    """The instructor's grade, or None until there is one. Never the AI's
+    prompting score: that measures how the team prompted, not what it handed in."""
+    return sub.instructor_score
 
 
 # ---------------------------------------------------------------------------
@@ -291,6 +294,12 @@ async def _detail(db, sub: TeamSubmission, *, for_instructor: bool, viewer_id: s
     scores_hidden = not for_instructor and not _session_feed_enabled(ch, sub.session_number)
     out = {
         **_summary(sub, names),
+        # Whose turns the team prompting score averages: a member with no scored
+        # coach turn is not in it, and saying so keeps that from being hidden.
+        "ai_score_covers": {
+            "scored": sum(1 for v in per_student.values() if v.get("avg_pei") is not None),
+            "members": len(members),
+        },
         "group_session_id": sub.group_session_id,
         "team_id": sub.group_id,
         "team_name": await _team_label(db, team) if team else "Team",
@@ -326,9 +335,7 @@ async def _detail(db, sub: TeamSubmission, *, for_instructor: bool, viewer_id: s
         mine = per_student.get(viewer_id) or {}
         out["my_pei"] = mine.get("avg_pei")
     if scores_hidden:
-        out.update(ai_score=None, ai_score_range=None, my_pei=None)
-        # With the feed off the final score is the instructor's or nothing.
-        out["final_score"] = sub.instructor_score
+        out.update(ai_score=None, ai_score_range=None, ai_score_covers=None, my_pei=None)
     return out
 
 
@@ -398,16 +405,20 @@ def render_submission_pdf(d: dict) -> bytes:
     cols = []
     if not d.get("scores_hidden"):
         rng = d.get("ai_score_range")
-        cols.append(("Team prompting score (PEI)", _fmt(d.get("ai_score")),
-                     f"members {_fmt(rng['min'])}-{_fmt(rng['max'])}" if rng else "", d.get("ai_score")))
+        cov = d.get("ai_score_covers") or {}
+        note = f"members {_fmt(rng['min'])}-{_fmt(rng['max'])}" if rng else ""
+        if cov.get("members") and cov.get("scored", 0) < cov["members"]:
+            note = f"covers {cov['scored']} of {cov['members']} members" + (f"; {note}" if note else "")
+        cols.append(("Team prompting score (PEI)", _fmt(d.get("ai_score")), note, d.get("ai_score"), True))
     cols.append(("Instructor score", _fmt(d.get("instructor_score")),
                  "not graded yet" if d.get("instructor_score") is None else
-                 (f"by {d['graded_by_name']}" if d.get("graded_by_name") else ""), d.get("instructor_score")))
+                 (f"by {d['graded_by_name']}" if d.get("graded_by_name") else ""), d.get("instructor_score"), False))
     cols.append(("Final score", _fmt(d.get("final_score")),
-                 "instructor's" if d.get("instructor_score") is not None else
-                 ("AI's" if d.get("final_score") is not None else ""), d.get("final_score")))
+                 "instructor's grade" if d.get("final_score") is not None else "not graded yet",
+                 d.get("final_score"), False))
     w = pdf.epw / len(cols)
-    for i, (label, value, note, raw) in enumerate(cols):
+    # Only the prompting score takes the PEI band colours; grades print in ink.
+    for i, (label, value, note, raw, is_pei) in enumerate(cols):
         x = pdf.l_margin + i * w + 4
         pdf.set_xy(x, top + 2.5)
         pdf.set_font("Helvetica", "B", 8)
@@ -415,7 +426,7 @@ def render_submission_pdf(d: dict) -> bytes:
         pdf.cell(w - 8, 4, label.upper())
         pdf.set_xy(x, top + 7)
         pdf.set_font("Helvetica", "B", 15)
-        pdf.set_text_color(*pei_rgb(raw))
+        pdf.set_text_color(*(pei_rgb(raw) if is_pei else (22, 18, 14)))
         pdf.cell(w - 8, 7, value)
         pdf.set_xy(x, top + 14)
         pdf.set_font("Helvetica", "", 8)
@@ -553,7 +564,8 @@ async def list_submissions(
     db: AsyncSession = Depends(get_db),
 ):
     """Instructor: every team on this assignment, one cell per session — not
-    started, in progress, or submitted (with AI, instructor and final score).
+    started, in progress, or submitted (with the AI prompting score and the
+    instructor's grade, which is the final score).
     A session that ended before submissions existed is recorded on first view."""
     await _assert_user_manages_classroom(db, user_id, classroom_id)
     ch = await db.get(Challenge, challenge_id)
@@ -624,7 +636,7 @@ async def get_submission(
 
 
 class GradeBody(BaseModel):
-    # None clears the override, so the AI score counts again.
+    # None clears the grade; the submission then has no final score.
     score: float | None = Field(None, ge=0, le=100)
     feedback: str | None = Field(None, max_length=MAX_FEEDBACK_CHARS)
 
@@ -638,7 +650,7 @@ async def grade_submission(
     user_id: str = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """Instructor: set (or clear) the score that replaces the AI's, and the
+    """Instructor: set (or clear) the grade, which is the final score, and the
     feedback the team sees. Clearing both returns the submission to ungraded."""
     await _assert_user_manages_classroom(db, user_id, classroom_id)
     sub = await _submission_in(db, classroom_id, challenge_id, submission_id)

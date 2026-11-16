@@ -45,11 +45,12 @@ export async function downloadAuthed(url, fallbackName) {
   setTimeout(() => URL.revokeObjectURL(href), 1000)
 }
 
-function ScoreTile({ label, value, note }) {
+// `grade` tiles are the instructor's marks, not PEI, so they skip the PEI band colours.
+function ScoreTile({ label, value, note, grade = false }) {
   return (
     <div className="flex-1 min-w-[120px] px-4 py-3">
       <div className="text-[10px] font-bold text-[#9A948E] uppercase tracking-[0.7px]">{label}</div>
-      <div className="text-[24px] font-bold leading-tight" style={{ color: scoreColor(value) }}>{fmtScore(value)}</div>
+      <div className="text-[24px] font-bold leading-tight" style={{ color: grade ? (value == null ? '#9A948E' : '#16120E') : scoreColor(value) }}>{fmtScore(value)}</div>
       {note && <div className="text-[11px] text-[#9A948E]">{note}</div>}
     </div>
   )
@@ -58,7 +59,10 @@ function ScoreTile({ label, value, note }) {
 export function SubmissionDocument({ data }) {
   const graded = data.instructor_score != null
   const submitted = data.submitted_at ? new Date(data.submitted_at + (data.submitted_at.endsWith('Z') ? '' : 'Z')) : null
-  const ended = { timer_expired: 'time ran out', manual: 'ended by the team' }[data.end_reason]
+  const ended = { timer_expired: 'time ran out', manual: 'ended by the team',
+                  team_ready: 'everyone marked it ready' }[data.end_reason]
+  const cov = data.ai_score_covers
+  const partial = cov && cov.members > 0 && cov.scored < cov.members
   const empty = !(data.sections || []).some(s => (s.content || '').trim())
 
   return (
@@ -76,13 +80,14 @@ export function SubmissionDocument({ data }) {
       <div className="flex flex-wrap mt-4 rounded-[10px] bg-[#F7F3EE] border border-[#EFE8DF]">
         {!data.scores_hidden && (
           <ScoreTile label="Team prompting score" value={data.ai_score}
-            note={data.ai_score_range ? `members ${fmtScore(data.ai_score_range.min)}–${fmtScore(data.ai_score_range.max)}` : 'PEI'} />
+            note={partial ? `covers ${cov.scored} of ${cov.members} members`
+              : data.ai_score_range ? `members ${fmtScore(data.ai_score_range.min)}–${fmtScore(data.ai_score_range.max)}` : 'PEI'} />
         )}
         {data.my_pei != null && <ScoreTile label="Your own average" value={data.my_pei} note="PEI" />}
-        <ScoreTile label="Instructor score" value={data.instructor_score}
+        <ScoreTile grade label="Instructor score" value={data.instructor_score}
           note={graded ? (data.graded_by_name ? `by ${data.graded_by_name}` : 'graded') : 'not graded yet'} />
-        <ScoreTile label="Final score" value={data.final_score}
-          note={graded ? "instructor's score" : data.final_score != null ? "AI's score" : ''} />
+        <ScoreTile grade label="Final score" value={data.final_score}
+          note={data.final_score != null ? "instructor's grade" : 'not graded yet'} />
       </div>
 
       {data.per_student?.length > 0 && (
