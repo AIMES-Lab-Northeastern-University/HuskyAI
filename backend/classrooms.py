@@ -426,7 +426,8 @@ async def list_classroom_linked_challenges(
                ClassroomChallenge.verification_policy,
                ClassroomChallenge.reference_corpus_id,
                ClassroomChallenge.revision_policy,
-               ClassroomChallenge.team_chat_logging)
+               ClassroomChallenge.team_chat_logging,
+               ClassroomChallenge.require_all_ready)
         .join(ClassroomChallenge, ClassroomChallenge.challenge_id == Challenge.id)
         .where(ClassroomChallenge.classroom_id == classroom_id)
         .order_by(ClassroomChallenge.sort_order, Challenge.title)
@@ -462,10 +463,11 @@ async def list_classroom_linked_challenges(
             "reference_corpus_id": reference_corpus_id,
             "require_revision_on_turn": _revision_turn(revision_policy),
             "team_chat_logging": team_chat_logging or "off",
+            "require_all_ready": bool(require_all_ready),
         }
         for (c, sort_order, mode, team_min, team_max, cc_id, study_arm,
              coach_prominence, verification_policy, reference_corpus_id,
-             revision_policy, team_chat_logging) in result.all()
+             revision_policy, team_chat_logging, require_all_ready) in result.all()
     ]
 
 
@@ -487,6 +489,9 @@ class StudySettingsBody(BaseModel):
     # Whether the team backchannel enters the research record. A PI decision
     # (collab-study-pending #3); "off" until it is made.
     team_chat_logging: str | None = Field(None, pattern="^(off|metadata|content)$")
+    # Team sessions end only when everyone who took part marks ready (no
+    # "Submit now without waiting"). The timer and the instructor still end them.
+    require_all_ready: bool | None = None
 
 
 @router.patch("/assignments/{classroom_challenge_id}/study")
@@ -522,6 +527,8 @@ async def update_study_settings(
         cc.verification_policy = body.verification_policy
     if body.team_chat_logging is not None:
         cc.team_chat_logging = body.team_chat_logging
+    if body.require_all_ready is not None:
+        cc.require_all_ready = body.require_all_ready
     if "require_revision_on_turn" in body.model_fields_set:
         # Rebuilt rather than mutated in place: SQLAlchemy does not see in-place
         # edits to a JSON column. Other keys in the policy are kept.
@@ -539,6 +546,7 @@ async def update_study_settings(
         "verification_policy": cc.verification_policy,
         "require_revision_on_turn": _revision_turn(cc.revision_policy),
         "team_chat_logging": cc.team_chat_logging,
+        "require_all_ready": bool(cc.require_all_ready),
     }
 
 

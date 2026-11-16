@@ -81,6 +81,7 @@ function StudySettings({ cc, onSaved }) {
   // Turn after which one graded revision is required; '' = no revision step.
   const [revisionTurn, setRevisionTurn] = useState(cc.require_revision_on_turn ?? '')
   const [teamChatLogging, setTeamChatLogging] = useState(cc.team_chat_logging || 'off')
+  const [requireAllReady, setRequireAllReady] = useState(!!cc.require_all_ready)
   const [saving, setSaving] = useState(false)
   const [msg, setMsg] = useState(null)
 
@@ -93,6 +94,7 @@ function StudySettings({ cc, onSaved }) {
         body: JSON.stringify({ study_arm: arm, coach_prominence: prominence,
                                verification_policy: verification,
                                team_chat_logging: teamChatLogging,
+                               require_all_ready: requireAllReady,
                                require_revision_on_turn: revisionTurn === '' ? null : Number(revisionTurn) }),
       })
       if (r.ok) { setMsg('Saved.'); onSaved?.(await r.json()) }
@@ -175,6 +177,18 @@ function StudySettings({ cc, onSaved }) {
               changing this later never adds text from earlier messages.
             </div>
           )}
+          <div style={row}>
+            <span style={lbl}>Handing in</span>
+            <label style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '12px', color: '#4A4440' }}>
+              <input type="checkbox" checked={requireAllReady} onChange={e => setRequireAllReady(e.target.checked)} />
+              Every teammate must mark the document ready
+            </label>
+          </div>
+          <div style={{ fontSize: '11px', color: '#9A948E', lineHeight: 1.6, margin: '-2px 0 8px 160px' }}>
+            {requireAllReady
+              ? 'No one student can submit for the team. The timer, or you from Submissions, can still end a session.'
+              : 'Any student can submit the document for the whole team without waiting for the others.'}
+          </div>
         </>
       )}
 

@@ -189,13 +189,13 @@ export default function FinalReview({
               {error && <div role="alert" className="text-[12px] text-[#C8102E] mt-2">{error}</div>}
             </div>
 
-            <div className="mt-auto pt-3 border-t border-[#EFE8DF]">
+            {review?.submit_without_waiting !== false && <div className="mt-auto pt-3 border-t border-[#EFE8DF]">
               <button type="button" onClick={onSubmitNow} disabled={ending}
                       className="text-[12px] font-bold text-[#C8102E] underline bg-transparent border-0 p-0 cursor-pointer disabled:opacity-50">
                 {ending ? 'Submitting…' : 'Submit now without waiting'}
               </button>
               <div className="text-[11px] text-[#9A948E] mt-1">Ends the session for the whole team.</div>
-            </div>
+            </div>}
           </aside>
         </div>
 

@@ -421,6 +421,11 @@ class ClassroomChallenge(Base):
     team_chat_logging: Mapped[str] = mapped_column(
         String(16), default="off", nullable=False
     )
+    # When true, a team session ends only when every member who took part marks
+    # the document ready (or the timer or the instructor ends it): the "Submit
+    # now without waiting" shortcut is refused, so one student cannot hand in
+    # an unfinished document for the whole team.
+    require_all_ready: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
 
 
 class InstructorTestEnrollment(Base):
@@ -1045,6 +1050,7 @@ _SQLITE_ADDED_COLUMNS = [
     ("eval_results", "score_status", "VARCHAR(16)"),
     ("eval_results", "scored_at", "DATETIME"),
     ("group_sessions", "review_started_at", "DATETIME"),
+    ("classroom_challenges", "require_all_ready", "BOOLEAN NOT NULL DEFAULT 0"),
 ]
 
 
@@ -1150,6 +1156,8 @@ async def init_db():
                 "ON eval_results (score_status)",
                 "ALTER TABLE group_sessions ADD COLUMN IF NOT EXISTS "
                 "review_started_at TIMESTAMP WITHOUT TIME ZONE",
+                "ALTER TABLE classroom_challenges ADD COLUMN IF NOT EXISTS "
+                "require_all_ready BOOLEAN NOT NULL DEFAULT false",
             ):
                 await conn.execute(text(_ddl))
             # NULL for accounts that predate password-reset support: those tokens

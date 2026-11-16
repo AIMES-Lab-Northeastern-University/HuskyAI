@@ -3978,6 +3978,11 @@ async def end_group_session(
         deadline = _group_deadline(gs)
         if deadline is not None and datetime.utcnow() >= deadline:
             return await _end_coach_session(db, gs, private, end_reason="timer_expired")
+        if await _requires_all_ready(db, gs):
+            raise HTTPException(
+                status_code=409,
+                detail="Your instructor requires every teammate to mark the document ready before it is submitted.",
+            )
         me = await db.get(User, user_id)
         return await _end_coach_session(db, gs, private, end_reason="manual",
                                         ended_by=(user_id, me.name if me else None))
@@ -4047,6 +4052,9 @@ async def _review_state(db, gs) -> dict:
     )).scalars().all())
     required_ids = {uid for uid, _ in required}
     return {
+        # False when the instructor requires every ready mark: the client then
+        # hides "Submit now without waiting", which /end would refuse anyway.
+        "submit_without_waiting": not await _requires_all_ready(db, gs),
         "started_at": gs.review_started_at.isoformat() + "Z" if gs.review_started_at else None,
         "required": [{"user_id": uid, "name": name} for uid, name in required],
         "ready_user_ids": [uid for uid, _ in required if uid in marks],
@@ -4167,6 +4175,20 @@ async def set_review_ready(
     me = await db.get(User, user_id)
     await _notify_review(gs.id, state, **({"started_by_name": me.name if me else None} if started else {}))
     return state
+
+
+async def _requires_all_ready(db, gs) -> bool:
+    """The assignment's "everyone must mark ready" setting for this session."""
+    team = await db.get(GroupChallenge, gs.group_id)
+    if team is None or not team.classroom_id:
+        return False
+    flag = (await db.execute(
+        select(ClassroomChallenge.require_all_ready).where(
+            ClassroomChallenge.classroom_id == team.classroom_id,
+            ClassroomChallenge.challenge_id == gs.challenge_id,
+        )
+    )).scalar_one_or_none()
+    return bool(flag)
 
 
 async def _team_chat_attachment_or_403(db, group_id: str, attachment_id: str, user_id: str):
