@@ -392,3 +392,30 @@ async def test_the_section_listing_carries_the_timer_so_an_edit_does_not_clear_i
         mine = [c for c in listing.json() if c["id"] == ch_id][0]
         assert mine["time_limit_minutes"] == 20
         assert mine["min_turns"] == 2
+
+
+@pytest.mark.asyncio
+async def test_a_new_team_assignment_requires_every_ready_mark(asgi_app):
+    """Handing in is on by default for new team assignments, so one student
+    cannot submit for the team unless the instructor turns it off; a solo
+    assignment has no team to wait for."""
+    from database import AsyncSessionLocal, ClassroomChallenge
+    from sqlalchemy import select
+
+    async with AsyncClient(transport=ASGITransport(app=asgi_app), base_url="http://test") as client:
+        h, room = await _instructor_with_room(client)
+        ids = {}
+        for mode in ("group", "solo"):
+            r = await client.post("/challenges", json={
+                "classroom_id": room, "title": f"Default {mode}", "description": "d",
+                "total_sessions": 1, "mode": mode,
+            }, headers=h)
+            assert r.status_code == 201, r.text
+            ids[mode] = r.json()["id"]
+
+    async with AsyncSessionLocal() as db:
+        flags = dict((await db.execute(
+            select(ClassroomChallenge.challenge_id, ClassroomChallenge.require_all_ready)
+            .where(ClassroomChallenge.classroom_id == room)
+        )).all())
+    assert flags[ids["group"]] is True and flags[ids["solo"]] is False

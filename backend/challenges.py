@@ -1481,6 +1481,10 @@ async def create_challenge(
             mode=body.mode,
             team_min=body.team_min,
             team_max=body.team_max,
+            # New team assignments start with every ready mark required, so no
+            # one student can hand in for the team unless the instructor turns
+            # it off. Existing assignments keep the setting they have.
+            require_all_ready=body.mode == "group",
         )
     )
     await db.commit()
