@@ -4277,9 +4277,13 @@ async def instructor_end_session(
     summary = await _end_coach_session(db, gs, private, end_reason="instructor",
                                        ended_by=(user_id, me.name if me else "Your instructor"))
     if gs.end_reason == "instructor":
+        # consent_research=True: consent is otherwise taken from the actor, the
+        # instructor, which would keep the intervention out of every consented
+        # export. The event names no student and carries no student content.
         await log_event(action="session_ended_by_instructor", target="artifact", actor_kind="system",
                         group_session_id=gs.id, actor_user_id=user_id,
-                        classroom_id=classroom_id, challenge_id=challenge_id)
+                        classroom_id=classroom_id, challenge_id=challenge_id,
+                        consent_research=True)
     return summary
 
 
@@ -4344,9 +4348,11 @@ async def instructor_reopen_session(
     gs.review_started_at = None
     gs.time_limit_minutes = new_limit
     await db.commit()
+    # Exportable for the same reason as session_ended_by_instructor.
     await log_event(action="session_reopened", target="artifact", actor_kind="system",
                     group_session_id=gs.id, actor_user_id=user_id,
-                    classroom_id=classroom_id, challenge_id=challenge_id, payload=previous)
+                    classroom_id=classroom_id, challenge_id=challenge_id, payload=previous,
+                    consent_research=True)
     deadline = _group_deadline(gs)
     return {"status": gs.status, "deadline": deadline.isoformat() + "Z" if deadline else None,
             "discarded_grade": previous["discarded_grade"]}
