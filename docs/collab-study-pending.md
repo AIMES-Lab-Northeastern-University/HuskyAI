@@ -1,8 +1,23 @@
 # Collaborative study — pending work
 
-Status as of 2026-11-09. Branch `feature/student-progress` (PR #18): backend
-316 tests passing with `REDIS_URL` set, on SQLite and on Postgres (306 + 10
-skipped without Redis), frontend 26 passing.
+Status as of 2026-11-15. Branch `feature/student-progress` (PR #18): backend
+319 passing + 10 skipped (Redis-only) on SQLite, frontend 26 passing. The
+2026-11-15 changes below have not yet been run on Postgres or with Redis; the
+last full Postgres run (316 passing) was 2026-11-09.
+
+**Since 2026-11-09 (grading review).** An instructor review of grading found the
+team prompting score shown as a submission's "final score". Fixed and built,
+none needing a PI decision: the final score is now the instructor's grade only;
+the instructor gets document checks on every submission (length against target,
+writing share, verbatim coach text and whether it was reworked, last-minute
+edits; `backend/document_checks.py`), a live view of a running team's document,
+"End & submit" for a session nobody is finishing, a reopen for one handed in by
+mistake, and a **Handing in** setting that removes "Submit now without
+waiting". The prompting score now says how many members it covers. Still open
+from that review: instructors cannot read coach transcripts (needs the consent
+wording, item 1), whether a member with no scored turns should count in the
+team score (a change to item 4's definition, so the PI's), and there are no due
+dates for untimed sessions (the instructor's End is the workaround).
 
 **Since 2026-10-04.** Item 4 is decided and built (equal-weight team PEI).
 Item 8 has its tests. Team sessions now end through a final review where every
