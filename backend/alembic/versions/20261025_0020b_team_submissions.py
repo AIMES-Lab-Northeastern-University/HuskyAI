@@ -4,7 +4,7 @@ with the AI's team score and the instructor's grade.
 A new table, so init_db's create_all would also make it; the migration keeps
 Alembic's history in step with the models.
 
-Revision ID: 20261025_0020
+Revision ID: 20261025_0020b
 Revises: 20261018_0019
 Create Date: 2026-10-25
 """
@@ -14,7 +14,7 @@ from typing import Sequence, Union
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = "20261025_0020"
+revision: str = "20261025_0020b"
 down_revision: Union[str, None] = "20261018_0019"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
