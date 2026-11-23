@@ -621,8 +621,8 @@ export default function GroupChat() {
             {challengeContext && (
               <div className="px-6 pt-4">
                 <div className="bg-[#FDFCFB] border border-[#E7E0D8] rounded-[12px] p-4" style={{ borderWidth: '1.5px' }}>
-                  <div className="text-[11px] font-bold text-[#9A948E] uppercase tracking-[0.7px] mb-1">Goal</div>
-                  <div className="text-[13px] text-[#4A4440] leading-[1.6]">{challengeContext.goal || challengeContext.brief}</div>
+                  <div className="text-[11px] font-bold text-[#9A948E] uppercase tracking-[0.7px] mb-1">{challengeContext.description ? 'Task' : 'Goal'}</div>
+                  <div className="text-[13px] text-[#4A4440] leading-[1.6] whitespace-pre-wrap max-h-[30vh] overflow-y-auto">{challengeContext.description || challengeContext.goal || challengeContext.brief}</div>
                 </div>
               </div>
             )}

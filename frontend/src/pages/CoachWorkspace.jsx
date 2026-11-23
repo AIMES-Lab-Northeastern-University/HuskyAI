@@ -1331,8 +1331,10 @@ export default function CoachWorkspace() {
             )}
           </div>
 
-          {challengeContext && (challengeContext.goal || challengeContext.brief || challengeContext.seed_question) && (() => {
-            const open = taskOpen ?? messages.length === 0
+          {challengeContext && (challengeContext.description || challengeContext.goal || challengeContext.brief || challengeContext.seed_question) && (() => {
+            // Open until the student hides it: the problem statement is the
+            // only place the task is spelled out once the team is writing.
+            const open = taskOpen ?? true
             return (
               <div className="px-5 py-3 bg-[#FDFCFB] border-b border-[#E7E0D8] flex-shrink-0" style={{ borderBottomWidth: '1.5px' }}>
                 <button type="button" onClick={() => setTaskOpen(!open)} aria-expanded={open}
@@ -1344,7 +1346,10 @@ export default function CoachWorkspace() {
                   <span className="text-[11px] text-[#9A948E] ml-auto flex-shrink-0">{open ? 'Hide' : 'Show'}</span>
                 </button>
                 {open && (
-                  <div className="mt-2 flex flex-col gap-1.5 text-[13px] leading-relaxed">
+                  <div className="mt-2 flex flex-col gap-1.5 text-[13px] leading-relaxed max-h-[40vh] overflow-y-auto">
+                    {challengeContext.description && (
+                      <div className="text-[#16120E] whitespace-pre-wrap">{challengeContext.description}</div>
+                    )}
                     {challengeContext.goal && (
                       <div className="text-[#4A4440]"><strong className="text-[#16120E]">Goal:</strong> {challengeContext.goal}</div>
                     )}
