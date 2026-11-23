@@ -1,6 +1,6 @@
 # Study event schema
 
-**Schema version: 1.3.0** — echoed as `schema_version` in API responses. Any
+**Schema version: 1.4.0** — echoed as `schema_version` in API responses. Any
 change to a field's meaning is a version bump, not a silent edit.
 
 Changes since 1.0.0 (all additive): the `group_chat.message` action, the
@@ -12,6 +12,11 @@ Text-only messages log exactly as in 1.1.0.
 
 Changes in 1.3.0 (additive): two `system` events on `target = artifact` for an
 instructor's intervention, `session_ended_by_instructor` and `session_reopened`.
+
+Changes in 1.4.0 (additive): `coach.transcripts_viewed_by_instructor`, written
+each time an instructor opens a team session's coach chats. Only possible on an
+assignment whose "Instructors can read coach chats" setting was on before any
+team started.
 
 One table, `study_events`, holds every action in a collaborative-study session
 in a single total order. It is append-only. Nothing in it is ever updated or
@@ -79,6 +84,7 @@ Three properties follow, and they are structural rather than conventional:
 | Action | Emitted when | Payload |
 |---|---|---|
 | `turn` | A completed coach turn is persisted. | `turn`, `pei` |
+| `transcripts_viewed_by_instructor` | Since 1.4.0. An instructor opened the team session's private coach chats from Submissions. `actor_kind = system`, `actor_user_id` is the instructor, `consent_research = true` (it names no student and carries no chat text). | `students` (how many chats were shown) |
 
 ### `target = verification` (Phase 5)
 

@@ -15,8 +15,8 @@ edits; `backend/document_checks.py`), a live view of a running team's document,
 mistake (a cleared grade is kept and shown again when regrading), and a
 **Handing in** setting that removes "Submit now without waiting", on by default
 for new team assignments. The prompting score now says how many members it covers. Still open
-from that review: instructors cannot read coach transcripts (needs the consent
-wording, item 1), whether a member with no scored turns should count in the
+from that review: coach transcripts are built behind the **Coach chats**
+setting (off; turn it on only once the consent wording in item 1 covers it), whether a member with no scored turns should count in the
 team score (a change to item 4's definition, so the PI's), and there are no due
 dates for untimed sessions (the instructor's End is the workaround).
 

@@ -34,6 +34,7 @@ from database import (
     Artifact,
     ArtifactRevision,
     Challenge,
+    ClassroomChallenge,
     Conversation,
     EvalResult,
     GroupChallenge,
@@ -636,6 +637,12 @@ async def list_submissions(
                       "sessions": [{"session_number": n, "title": _session_title(ch, n)}
                                    for n in range(1, total + 1)]},
         "teams": out_teams,
+        # Whether the instructor may open each member's coach chat.
+        "coach_transcripts_enabled": bool((await db.execute(
+            select(ClassroomChallenge.instructor_reads_coach).where(
+                ClassroomChallenge.classroom_id == classroom_id,
+                ClassroomChallenge.challenge_id == challenge_id)
+        )).scalar_one_or_none()),
         "counts": {"teams": len(teams), "submitted": len(all_subs),
                    "graded": sum(1 for s in all_subs if s.graded_at)},
     }

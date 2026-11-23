@@ -48,7 +48,7 @@ from study_policy import resolve_for_group_session
 
 # Version of the study event schema (docs/event-schema.md). Echoed in research
 # responses so an exported dataset is interpretable against a fixed spec.
-STUDY_SCHEMA_VERSION = "1.3.0"
+STUDY_SCHEMA_VERSION = "1.4.0"
 from auth import router as auth_router, resolve_token_user_id, pwd_context
 import study_mode
 from challenges import router as challenges_router, seed_challenges, get_current_user, get_db
@@ -3174,6 +3174,8 @@ async def coach_websocket_endpoint(
             "remaining_seconds": (max(0, int((deadline - datetime.utcnow()).total_seconds()))
                                   if deadline else None),
             "review": await _review_state_for(group_session_id),
+            # The workspace says "private to you" only when this is false.
+            "coach_visible_to_instructor": await _coach_visible_for(group_session_id),
         }))
         if session_data:
             await websocket.send_text(json.dumps({
@@ -4332,18 +4334,38 @@ async def set_review_ready(
     return state
 
 
-async def _requires_all_ready(db, gs) -> bool:
-    """The assignment's "everyone must mark ready" setting for this session."""
+async def _assignment_flag(db, gs, column) -> bool:
+    """One boolean setting of the assignment this team session belongs to."""
     team = await db.get(GroupChallenge, gs.group_id)
     if team is None or not team.classroom_id:
         return False
     flag = (await db.execute(
-        select(ClassroomChallenge.require_all_ready).where(
+        select(column).where(
             ClassroomChallenge.classroom_id == team.classroom_id,
             ClassroomChallenge.challenge_id == gs.challenge_id,
         )
     )).scalar_one_or_none()
     return bool(flag)
+
+
+async def _requires_all_ready(db, gs) -> bool:
+    """The assignment's "everyone must mark ready" setting for this session."""
+    return await _assignment_flag(db, gs, ClassroomChallenge.require_all_ready)
+
+
+async def _instructor_reads_coach(db, gs) -> bool:
+    """Whether the instructor may read this session's private coach chats."""
+    return await _assignment_flag(db, gs, ClassroomChallenge.instructor_reads_coach)
+
+
+async def _coach_visible_for(group_session_id: str) -> bool:
+    try:
+        async with AsyncSessionLocal() as db:
+            gs = await db.get(GroupSession, group_session_id)
+            return bool(gs) and await _instructor_reads_coach(db, gs)
+    except Exception:
+        log.exception("could not read the coach visibility setting")
+        return False
 
 
 # ---- Instructor control of a team session -------------------------------------
@@ -4407,6 +4429,63 @@ async def instructor_live_document(
                      for s in sections],
         "document_checks": checks,
     }
+
+
+@app.get("/classrooms/{classroom_id}/challenges/{challenge_id}/teams/{team_id}/sessions/{session_num}/coach")
+async def instructor_coach_transcripts(
+    classroom_id: str, challenge_id: str, team_id: str, session_num: int,
+    user_id: str = Depends(get_current_user),
+    db=Depends(get_db),
+):
+    """Read-only: each member's private coach chat for one team session, with
+    the prompting score of every scored turn. Only when the assignment's
+    "instructors can read coach chats" setting is on, which students are shown
+    in their workspace. Every read is logged."""
+    team, gs = await _instructor_team_session(db, classroom_id, challenge_id, team_id, session_num, user_id)
+    if not await _instructor_reads_coach(db, gs):
+        raise HTTPException(
+            status_code=403,
+            detail="Coach chats are private for this assignment. Turn on \"Instructors can read "
+                   "coach chats\" in the study settings before teams start.",
+        )
+    private = await _private_coach_conversations(db, gs.id)
+    names = {u.id: u.name for u in (await db.execute(
+        select(User).where(User.id.in_([c.user_id for c in private]))
+    )).scalars().all()} if private else {}
+    students = []
+    for conv in private:
+        msgs = (await db.execute(
+            select(Message).where(Message.conversation_id == conv.id)
+            .order_by(Message.created_at, Message.id)
+        )).scalars().all()
+        evals = {e.turn_number: e for e in (await db.execute(
+            select(EvalResult).where(EvalResult.conversation_id == conv.id)
+        )).scalars().all()}
+        turn, out = 0, []
+        for m in msgs:
+            item = {"role": "student" if m.role == "user" else "coach", "content": m.content,
+                    "at": m.created_at.isoformat() + "Z" if m.created_at else None}
+            if m.role == "user":
+                turn += 1
+                ev = evals.get(turn)
+                item["turn"] = turn
+                item["pei"] = round(ev.pei, 1) if ev is not None and ev.pei is not None else None
+            out.append(item)
+        peis = [i["pei"] for i in out if i.get("pei") is not None]
+        students.append({
+            "name": names.get(conv.user_id, "Former member"),
+            "turns": turn,
+            "avg_pei": round(sum(peis) / len(peis), 1) if peis else None,
+            "messages": out,
+        })
+    students.sort(key=lambda s: s["name"].lower())
+    # The audit trail of who read which chats. Names no student and carries no
+    # chat text; consent_research=True for the same reason as an instructor's end.
+    await log_event(action="transcripts_viewed_by_instructor", target="coach", actor_kind="system",
+                    group_session_id=gs.id, actor_user_id=user_id,
+                    classroom_id=classroom_id, challenge_id=challenge_id,
+                    payload={"students": len(students)}, consent_research=True)
+    return {"group_session_id": gs.id, "status": gs.status, "students": students}
 
 
 @app.post("/classrooms/{classroom_id}/challenges/{challenge_id}/teams/{team_id}/sessions/{session_num}/end")
