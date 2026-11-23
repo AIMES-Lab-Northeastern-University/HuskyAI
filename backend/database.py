@@ -428,6 +428,12 @@ class ClassroomChallenge(Base):
     # now without waiting" shortcut is refused, so one student cannot hand in
     # an unfinished document for the whole team.
     require_all_ready: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    # When true, the section's instructors can read each student's private
+    # coach chat for this assignment, and the workspace tells students so. Off
+    # by default: students are otherwise told their coach is private. It can
+    # only be turned on before any team has started, so no chat written under
+    # "private" is ever read.
+    instructor_reads_coach: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
 
 
 class InstructorTestEnrollment(Base):
@@ -1219,6 +1225,7 @@ _SQLITE_ADDED_COLUMNS = [
     ("eval_results", "scored_at", "DATETIME"),
     ("group_sessions", "review_started_at", "DATETIME"),
     ("classroom_challenges", "require_all_ready", "BOOLEAN NOT NULL DEFAULT 0"),
+    ("classroom_challenges", "instructor_reads_coach", "BOOLEAN NOT NULL DEFAULT 0"),
     ("study_participants", "enroll_seq", "INTEGER"),
 ]
 
@@ -1342,6 +1349,8 @@ async def init_db():
                 "review_started_at TIMESTAMP WITHOUT TIME ZONE",
                 "ALTER TABLE classroom_challenges ADD COLUMN IF NOT EXISTS "
                 "require_all_ready BOOLEAN NOT NULL DEFAULT false",
+                "ALTER TABLE classroom_challenges ADD COLUMN IF NOT EXISTS "
+                "instructor_reads_coach BOOLEAN NOT NULL DEFAULT false",
             ):
                 await conn.execute(text(_ddl))
             # NULL for accounts that predate password-reset support: those tokens

@@ -438,7 +438,8 @@ async def list_classroom_linked_challenges(
                ClassroomChallenge.reference_corpus_id,
                ClassroomChallenge.revision_policy,
                ClassroomChallenge.team_chat_logging,
-               ClassroomChallenge.require_all_ready)
+               ClassroomChallenge.require_all_ready,
+               ClassroomChallenge.instructor_reads_coach)
         .join(ClassroomChallenge, ClassroomChallenge.challenge_id == Challenge.id)
         .where(ClassroomChallenge.classroom_id == classroom_id)
         .order_by(ClassroomChallenge.sort_order, Challenge.title)
@@ -475,10 +476,12 @@ async def list_classroom_linked_challenges(
             "require_revision_on_turn": _revision_turn(revision_policy),
             "team_chat_logging": team_chat_logging or "off",
             "require_all_ready": bool(require_all_ready),
+            "instructor_reads_coach": bool(instructor_reads_coach),
         }
         for (c, sort_order, mode, team_min, team_max, cc_id, study_arm,
              coach_prominence, verification_policy, reference_corpus_id,
-             revision_policy, team_chat_logging, require_all_ready) in result.all()
+             revision_policy, team_chat_logging, require_all_ready,
+             instructor_reads_coach) in result.all()
     ]
 
 
@@ -503,6 +506,9 @@ class StudySettingsBody(BaseModel):
     # Team sessions end only when everyone who took part marks ready (no
     # "Submit now without waiting"). The timer and the instructor still end them.
     require_all_ready: bool | None = None
+    # Instructors may read each student's private coach chat. Turning it on is
+    # refused once any team has started (see update_study_settings).
+    instructor_reads_coach: bool | None = None
 
 
 @router.patch("/assignments/{classroom_challenge_id}/study")
@@ -540,6 +546,27 @@ async def update_study_settings(
         cc.team_chat_logging = body.team_chat_logging
     if body.require_all_ready is not None:
         cc.require_all_ready = body.require_all_ready
+    if body.instructor_reads_coach is not None:
+        if body.instructor_reads_coach and not cc.instructor_reads_coach:
+            # Students who started under "Your coach is private to you" wrote
+            # their chats on that promise; turning reading on now would expose
+            # them. Turning it off is always allowed.
+            started = (await db.execute(
+                select(GroupSession.id)
+                .join(GroupChallenge, GroupChallenge.id == GroupSession.group_id)
+                .where(GroupChallenge.classroom_id == cc.classroom_id,
+                       GroupChallenge.challenge_id == cc.challenge_id,
+                       GroupSession.started_at.is_not(None))
+                .limit(1)
+            )).scalar_one_or_none()
+            if started is not None:
+                raise HTTPException(
+                    status_code=409,
+                    detail="A team has already started this assignment, and its students were "
+                           "told their coach is private. Coach chats can only be made readable "
+                           "before any team starts.",
+                )
+        cc.instructor_reads_coach = body.instructor_reads_coach
     if "require_revision_on_turn" in body.model_fields_set:
         # Rebuilt rather than mutated in place: SQLAlchemy does not see in-place
         # edits to a JSON column. Other keys in the policy are kept.
@@ -558,6 +585,7 @@ async def update_study_settings(
         "require_revision_on_turn": _revision_turn(cc.revision_policy),
         "team_chat_logging": cc.team_chat_logging,
         "require_all_ready": bool(cc.require_all_ready),
+        "instructor_reads_coach": bool(cc.instructor_reads_coach),
     }
 
 
