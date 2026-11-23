@@ -2200,6 +2200,20 @@ async def _is_group_member(group_id: str, user_id: str) -> bool:
         return r.scalar_one_or_none() is not None
 
 
+async def _team_arm(group_id: str) -> str | None:
+    """The study arm of the assignment this team belongs to."""
+    async with AsyncSessionLocal() as db:
+        team = await db.get(GroupChallenge, group_id)
+        if not team or not team.classroom_id:
+            return None
+        return (await db.execute(
+            select(ClassroomChallenge.study_arm).where(
+                ClassroomChallenge.classroom_id == team.classroom_id,
+                ClassroomChallenge.challenge_id == team.challenge_id,
+            )
+        )).scalar_one_or_none()
+
+
 async def _group_team_min(group_id: str) -> int:
     """The minimum live members a team needs to run a coach turn. Sourced from the
     assignment (ClassroomChallenge.team_min) for the team's section+challenge.
@@ -2642,6 +2656,12 @@ async def group_websocket_endpoint(
         return
     if not await _is_group_member(group_id, user_id):
         await websocket.close(code=4003, reason="Not a member of this group")
+        return
+    # A team on the private-coach + shared-document arm works in /ws/coach.
+    # Without this, an old link or tab would run the shared-coach chat on the
+    # same team, with no document, under a condition it is not assigned.
+    if await _team_arm(group_id) == "collab_coach_artifact":
+        await websocket.close(code=4006, reason="This team works in the team workspace")
         return
 
     ensured = await _ensure_group_session(group_id, session_num)

@@ -445,6 +445,8 @@ export default function GroupChat() {
       setConnStatus('disconnected'); setIsStreaming(false); setIsTyping(false); setIsEvaluating(false)
       if (e.code === 4001) { handleLogout(); return }
       if (e.code === 4003) { setConnStatus('error'); return } // not a member — don't retry
+      // This team works in the private-coach workspace with the shared document.
+      if (e.code === 4006) { navigate(`/coach/${groupId}`, { replace: true }); return }
       if (sessionEndedRef.current) return
       reconnectTimer.current = setTimeout(connect, 3000)
     }
