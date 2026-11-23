@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Optional
@@ -743,18 +744,39 @@ async def _assert_user_manages_classroom(db: AsyncSession, user_id: str, classro
     return room
 
 
+DEFAULT_SESSION_GOAL = "Practice clear, iterative prompting with the AI coach."
+DEFAULT_SEED_QUESTION = "What would you like to work on in this session?"
+_DEFAULT_BRIEF_RE = re.compile(
+    r"^This is session \d+ of \d+\. State your goal, add context, and refine your "
+    r"prompts using the coach's feedback\.$"
+)
+
+
+def session_guidance(sd: dict) -> dict:
+    """The session's goal, brief and starter question, with each one left as
+    None while it is still the generic text every instructor-made challenge
+    starts with. That text says nothing about the task, so showing it as the
+    "Task" hides the instructor's real problem statement."""
+    goal, brief, seed = sd.get("goal"), sd.get("brief"), sd.get("seed_question")
+    return {
+        "goal": None if goal == DEFAULT_SESSION_GOAL else goal,
+        "brief": None if brief and _DEFAULT_BRIEF_RE.match(brief) else brief,
+        "seed_question": None if seed == DEFAULT_SEED_QUESTION else seed,
+    }
+
+
 def _default_sessions_data(total: int) -> list[dict]:
     sessions = []
     for i in range(1, total + 1):
         sessions.append(
             {
                 "title": f"Session {i}",
-                "goal": "Practice clear, iterative prompting with the AI coach.",
+                "goal": DEFAULT_SESSION_GOAL,
                 "brief": (
                     f"This is session {i} of {total}. State your goal, add context, and refine your "
                     "prompts using the coach's feedback."
                 ),
-                "seed_question": "What would you like to work on in this session?",
+                "seed_question": DEFAULT_SEED_QUESTION,
                 "system_prompt_extra": (
                     "You are an AI fluency coach. Ask clarifying questions, encourage iteration on "
                     "prompts, and connect answers to stronger human-led use of AI."

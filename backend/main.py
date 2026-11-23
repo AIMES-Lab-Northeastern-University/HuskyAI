@@ -41,7 +41,7 @@ from submissions import (
 )
 from document_checks import document_checks
 from groups import _members_payload
-from challenges import _assert_user_manages_classroom
+from challenges import _assert_user_manages_classroom, session_guidance
 from types import SimpleNamespace
 from rate_limit import close_rate_limit_clients
 from study_policy import resolve_for_group_session
@@ -959,6 +959,17 @@ async def _study_deadline_watchdog(websocket: WebSocket, conversation_id: str,
         log.debug(f"study deadline watchdog for {conversation_id}: {e}")
 
 
+def _team_challenge_context(session_data: dict) -> dict:
+    """The "Task" a team workspace shows: the instructor's problem statement,
+    plus the session's goal, brief and starter question unless those are still
+    the generic defaults."""
+    return {
+        "title": session_data.get("title"),
+        "description": session_data.get("challenge_description") or None,
+        **session_guidance(session_data),
+    }
+
+
 async def _build_system_prompt(challenge_id: str | None, session_num: int | None) -> tuple[str, dict | None]:
     """Return (system_prompt, session_data_dict) for the given challenge/session."""
     if not challenge_id:
@@ -974,10 +985,12 @@ async def _build_system_prompt(challenge_id: str | None, session_num: int | None
                 idx = 0
             sd = ch.sessions_data[idx]
             extra = sd.get("system_prompt_extra", "")
+            description = (ch.description or "").strip()
             prompt = (
                 f"You are an expert AI tutor coaching a student through the following challenge:\n\n"
                 f"CHALLENGE: {ch.title}\n"
-                f"SESSION {idx + 1}: {sd['title']}\n"
+                + (f"PROBLEM STATEMENT:\n{description}\n\n" if description else "")
+                + f"SESSION {idx + 1}: {sd['title']}\n"
                 f"GOAL: {sd['goal']}\n\n"
                 f"CONTEXT FOR THIS SESSION:\n{sd['brief']}\n\n"
                 f"YOUR COACHING ROLE:\n{extra}\n\n"
@@ -985,7 +998,9 @@ async def _build_system_prompt(challenge_id: str | None, session_num: int | None
                 f"Guide the student to think through the problem rather than just giving answers. "
                 f"Ask probing questions. Celebrate good reasoning explicitly."
             )
-            return prompt, sd
+            # A copy, so the cached challenge row is never mutated; the team
+            # workspaces show the description as the task.
+            return prompt, {**sd, "challenge_description": description}
     except Exception as e:
         log.error(f"Failed to build challenge system prompt: {e}")
         return BASE_SYSTEM_PROMPT, None
@@ -2680,12 +2695,7 @@ async def group_websocket_endpoint(
         if session_data:
             await websocket.send_text(json.dumps({
                 "type": "challenge_context",
-                "data": {
-                    "title": session_data.get("title"),
-                    "goal": session_data.get("goal"),
-                    "brief": session_data.get("brief"),
-                    "seed_question": session_data.get("seed_question"),
-                },
+                "data": _team_challenge_context(session_data),
             }))
         if room.history:
             client_history = [
@@ -3168,12 +3178,7 @@ async def coach_websocket_endpoint(
         if session_data:
             await websocket.send_text(json.dumps({
                 "type": "challenge_context",
-                "data": {
-                    "title": session_data.get("title"),
-                    "goal": session_data.get("goal"),
-                    "brief": session_data.get("brief"),
-                    "seed_question": session_data.get("seed_question"),
-                },
+                "data": _team_challenge_context(session_data),
             }))
         if state["history"]:
             await websocket.send_text(json.dumps({
