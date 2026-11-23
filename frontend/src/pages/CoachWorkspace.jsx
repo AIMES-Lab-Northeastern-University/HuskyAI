@@ -440,6 +440,8 @@ export default function CoachWorkspace() {
   // null = not toggled yet: expanded until the first message, then collapsed
   // to one line so it doesn't push the conversation down.
   const [taskOpen, setTaskOpen]       = useState(null)
+  // The assignment lets the instructor read this chat; the student is told.
+  const [coachVisible, setCoachVisible] = useState(false)
   const [condition, setCondition]     = useState(null)
 
   const [artifact, setArtifact]       = useState(null)
@@ -689,6 +691,7 @@ export default function CoachWorkspace() {
         setTimeLimit(data.time_limit_minutes ?? null)
         if (data.condition) setCondition(data.condition)
         if (data.group_session_id) setGsId(data.group_session_id)
+        setCoachVisible(!!data.coach_visible_to_instructor)
         if (typeof data.remaining_seconds === 'number') {
           setDeadlineMs(Date.now() + data.remaining_seconds * 1000)
           setRemainingMs(data.remaining_seconds * 1000)
@@ -1202,7 +1205,7 @@ export default function CoachWorkspace() {
           <div className="text-[11px] text-[#9A948E] truncate">
             {/* The study condition is deliberately NOT shown: a student who can
                 read their arm or prominence knows what is being measured. */}
-            Session {sessionNum}{challengeTitle && challengeContext?.title && !/^session \d+$/i.test(challengeContext.title.trim()) ? `: ${challengeContext.title}` : ''} · Your coach is private to you
+            Session {sessionNum}{challengeTitle && challengeContext?.title && !/^session \d+$/i.test(challengeContext.title.trim()) ? `: ${challengeContext.title}` : ''} · {coachVisible ? 'Your instructor can read your coach chat' : 'Your coach is private to you'}
           </div>
         </div>
         <div className="flex items-center gap-1.5">
@@ -1320,8 +1323,8 @@ export default function CoachWorkspace() {
         <div className={`${docWide ? 'flex-shrink-0' : 'flex-1'} ${docWide && coachHidden ? 'hidden' : 'flex'} flex-col min-w-0 border-r border-[#E7E0D8]`}
              style={{ borderRightWidth: '1.5px', width: docWide ? 400 : undefined }}>
           <div className="px-5 py-2.5 bg-[#FDFCFB] border-b border-[#E7E0D8] flex items-center gap-2 flex-shrink-0" style={{ borderBottomWidth: '1.5px' }}>
-            <span className="text-[11px] font-bold text-[#9A948E] uppercase tracking-[0.7px]">Your private coach</span>
-            <span className="text-[10px] text-[#9A948E]">· teammates cannot see this</span>
+            <span className="text-[11px] font-bold text-[#9A948E] uppercase tracking-[0.7px]">{coachVisible ? 'Your coach' : 'Your private coach'}</span>
+            <span className="text-[10px] text-[#9A948E]">{coachVisible ? '· teammates cannot see this; your instructor can' : '· teammates cannot see this'}</span>
             {turnCount > 0 && <span className="text-[11px] text-[#9A948E] ml-auto">Turn {turnCount}</span>}
             {docWide && (
               <button onClick={() => setCoachHidden(true)} title="Hide your coach to give the document more room"

@@ -299,6 +299,86 @@ function GradeForm({ data, setData, gradeUrl, onSaved }) {
   )
 }
 
+/**
+ * Read-only: each member's private coach chat for one team session, with the
+ * prompting score of each turn. Only on assignments whose students were told
+ * their instructor can read it; opening it is logged on the server.
+ */
+function CoachChatsModal({ url, title, onClose }) {
+  const [data, setData] = useState(null)
+  const [err, setErr] = useState('')
+  const [who, setWho] = useState(0)
+  useEffect(() => {
+    let live = true
+    ;(async () => {
+      try {
+        const r = await fetch(url, { headers: authHeaders() })
+        if (!r.ok) throw new Error(await readApiError(r, 'Could not load the coach chats'))
+        const d = await r.json()
+        if (live) { setData(d); setErr('') }
+      } catch (e) { if (live) setErr(String(e.message || e)) }
+    })()
+    return () => { live = false }
+  }, [url])
+  useEffect(() => {
+    const onKey = e => { if (e.key === 'Escape') onClose() }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [onClose])
+
+  const students = data?.students || []
+  const cur = students[who]
+  return (
+    <div role="dialog" aria-modal="true" aria-label="Coach chats" onClick={onClose}
+         className="fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-4" style={{ background: 'rgba(22,18,14,0.45)' }}>
+      <div onClick={e => e.stopPropagation()} className="bg-[#FDFCFB] rounded-[14px] flex flex-col w-full overflow-hidden"
+           style={{ maxWidth: '900px', height: 'min(90vh, 1000px)', border: '1.5px solid #E7E0D8' }}>
+        <div className="flex items-center gap-2 px-4 py-3 border-b border-[#E7E0D8] flex-shrink-0" style={{ borderBottomWidth: '1.5px' }}>
+          <span className="text-[14px] font-semibold text-[#16120E] truncate min-w-0">{title}</span>
+          <span className="text-[11px] text-[#9A948E] flex-shrink-0">Read-only</span>
+          <button type="button" onClick={onClose} aria-label="Close"
+                  className="ml-auto px-3 py-1.5 text-[12px] font-bold text-white bg-[#C8102E] rounded-[8px] border-0 cursor-pointer flex-shrink-0">
+            Close
+          </button>
+        </div>
+        {!data && !err && <div className="p-6 text-[13px] text-[#9A948E]">Loading…</div>}
+        {err && <div className="p-6 text-[13px] text-[#C8102E]">{err}</div>}
+        {data && students.length === 0 && <div className="p-6 text-[13px] text-[#9A948E]">Nobody has used the coach yet.</div>}
+        {cur && (
+          <>
+            <div className="flex gap-2 px-4 py-2 border-b border-[#E7E0D8] flex-wrap flex-shrink-0">
+              {students.map((s, i) => (
+                <button key={i} type="button" onClick={() => setWho(i)}
+                        className="px-3 py-1.5 text-[12px] font-semibold rounded-[8px] cursor-pointer"
+                        style={{ border: `1.5px solid ${i === who ? '#C8102E' : '#E7E0D8'}`, color: i === who ? '#C8102E' : '#4A4440', background: '#fff' }}>
+                  {s.name} · {s.turns} turn{s.turns === 1 ? '' : 's'}{s.avg_pei != null ? ` · avg ${fmtScore(s.avg_pei)}` : ''}
+                </button>
+              ))}
+            </div>
+            <div className="flex-1 overflow-y-auto px-5 py-4 flex flex-col gap-3 bg-white">
+              {cur.messages.map((m, i) => (
+                <div key={i} className={`flex ${m.role === 'student' ? 'justify-end' : 'justify-start'}`}>
+                  <div className="max-w-[80%]">
+                    <div className="text-[10px] text-[#9A948E] mb-0.5" style={{ textAlign: m.role === 'student' ? 'right' : 'left' }}>
+                      {m.role === 'student' ? `${cur.name} · turn ${m.turn}${m.pei != null ? ` · prompting ${fmtScore(m.pei)}` : ' · not scored'}` : 'Coach'}
+                      {m.at ? ` · ${new Date(m.at).toLocaleTimeString()}` : ''}
+                    </div>
+                    <div className={`px-4 py-2.5 rounded-[14px] text-[14px] leading-relaxed ${m.role === 'student' ? 'bg-[#F7F3EE] text-[#16120E]' : 'bg-[#FDFCFB] border border-[#E7E0D8] text-[#16120E]'}`}>
+                      {m.role === 'student'
+                        ? <div className="whitespace-pre-wrap">{m.content}</div>
+                        : <div className="prose-chat"><ReactMarkdown remarkPlugins={[remarkGfm]}>{keepLineBreaks(m.content)}</ReactMarkdown></div>}
+                    </div>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </>
+        )}
+      </div>
+    </div>
+  )
+}
+
 export default function TeamSubmissionsPanel({ classroomId, challengeId }) {
   const [data, setData] = useState(null)
   const [err, setErr] = useState('')
@@ -307,6 +387,7 @@ export default function TeamSubmissionsPanel({ classroomId, challengeId }) {
   const [zipErr, setZipErr] = useState('')
   const [onlyUngraded, setOnlyUngraded] = useState(false)
   const [live, setLive] = useState(null)  // { teamId, teamName, n }
+  const [chats, setChats] = useState(null)  // { teamId, teamName, n }
   const [busyCell, setBusyCell] = useState(null)
   const [actionMsg, setActionMsg] = useState(null)
 
@@ -467,6 +548,12 @@ export default function TeamSubmissionsPanel({ classroomId, challengeId }) {
                             </button>
                           </div>
                         )}
+                        {data.coach_transcripts_enabled && c.status !== 'not_started' && (
+                          <button type="button" onClick={() => setChats({ teamId: t.id, teamName: t.name, n: c.session_number })}
+                                  style={{ ...btn, marginTop: '6px', display: 'block' }}>
+                            Coach chats
+                          </button>
+                        )}
                       </td>
                     )
                   })}
@@ -480,6 +567,11 @@ export default function TeamSubmissionsPanel({ classroomId, challengeId }) {
       {live && (
         <LiveDocumentModal url={`${sessionUrl(live.teamId, live.n)}/document`} title={`${live.teamName} · Session ${live.n} (live)`}
                            onClose={() => setLive(null)} />
+      )}
+
+      {chats && (
+        <CoachChatsModal url={`${sessionUrl(chats.teamId, chats.n)}/coach`} title={`${chats.teamName} · Session ${chats.n} · coach chats`}
+                         onClose={() => setChats(null)} />
       )}
 
       {open && (

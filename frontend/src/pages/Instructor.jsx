@@ -82,6 +82,7 @@ function StudySettings({ cc, onSaved }) {
   const [revisionTurn, setRevisionTurn] = useState(cc.require_revision_on_turn ?? '')
   const [teamChatLogging, setTeamChatLogging] = useState(cc.team_chat_logging || 'off')
   const [requireAllReady, setRequireAllReady] = useState(!!cc.require_all_ready)
+  const [readsCoach, setReadsCoach] = useState(!!cc.instructor_reads_coach)
   const [saving, setSaving] = useState(false)
   const [msg, setMsg] = useState(null)
 
@@ -95,6 +96,7 @@ function StudySettings({ cc, onSaved }) {
                                verification_policy: verification,
                                team_chat_logging: teamChatLogging,
                                require_all_ready: requireAllReady,
+                               instructor_reads_coach: readsCoach,
                                require_revision_on_turn: revisionTurn === '' ? null : Number(revisionTurn) }),
       })
       if (r.ok) { setMsg('Saved.'); onSaved?.(await r.json()) }
@@ -188,6 +190,18 @@ function StudySettings({ cc, onSaved }) {
             {requireAllReady
               ? 'No one student can submit for the team. The timer, or you from Submissions, can still end a session.'
               : 'Any student can submit the document for the whole team without waiting for the others.'}
+          </div>
+          <div style={row}>
+            <span style={lbl}>Coach chats</span>
+            <label style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '12px', color: '#4A4440' }}>
+              <input type="checkbox" checked={readsCoach} onChange={e => setReadsCoach(e.target.checked)} />
+              Instructors can read each student's coach chat
+            </label>
+          </div>
+          <div style={{ fontSize: '11px', color: '#9A948E', lineHeight: 1.6, margin: '-2px 0 8px 160px' }}>
+            {readsCoach
+              ? 'Students are told their instructor can read their coach chat. Only use this once the consent notice covers it. Every time you open a chat it is logged.'
+              : 'Students are told their coach chat is private to them. This can only be turned on before any team starts.'}
           </div>
         </>
       )}
