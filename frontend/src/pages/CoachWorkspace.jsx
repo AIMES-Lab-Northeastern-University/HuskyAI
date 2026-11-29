@@ -428,6 +428,13 @@ export default function CoachWorkspace() {
   const [turnCount, setTurnCount]     = useState(0)
   const turnCountRef = useRef(0)
   useEffect(() => { turnCountRef.current = turnCount }, [turnCount])
+  // Completed exchanges as the server counts them (session_init's turn_count),
+  // and the prompt still waiting for its reply. If the socket drops before the
+  // reply finishes, the reconnect's count says whether the server ever took
+  // the turn; if not, the text goes back in the box instead of sitting in the
+  // chat looking sent.
+  const exchangesRef = useRef(0)
+  const pendingRef = useRef(null)  // { content, base }
   const [input, setInput]             = useState('')
   const [connStatus, setConn]         = useState('disconnected')
   const [members, setMembers]         = useState([])
@@ -686,7 +693,20 @@ export default function CoachWorkspace() {
   const handleMessage = useCallback((data) => {
     switch (data.type) {
       case 'session_init':
-        if (typeof data.turn_count === 'number') setTurnCount(data.turn_count)
+        if (typeof data.turn_count === 'number') {
+          setTurnCount(data.turn_count)
+          const p = pendingRef.current
+          pendingRef.current = null
+          if (p && data.turn_count <= p.base) {
+            setMessages(prev => {
+              const i = prev.findLastIndex(m => m.role === 'user')
+              return i !== -1 && prev[i].content === p.content ? prev.slice(0, i).concat(prev.slice(i + 1)) : prev
+            })
+            setInput(cur => cur || p.content)
+            setScoreNotice('The connection dropped before the coach got your last message, so it was not sent. It is back in the box; send it again.')
+          }
+          exchangesRef.current = data.turn_count
+        }
         if (data.review) setReview(data.review)
         setTimeLimit(data.time_limit_minutes ?? null)
         if (data.condition) setCondition(data.condition)
@@ -786,6 +806,7 @@ export default function CoachWorkspace() {
         break
       case 'done':
         setIsStreaming(false); setIsTyping(false)
+        if (pendingRef.current) { exchangesRef.current = pendingRef.current.base + 1; pendingRef.current = null }
         setMessages(prev => [...prev, { role: 'assistant', content: data.full_response || streamBuf.current }])
         streamBuf.current = ''; setStreaming('')
         break
@@ -880,6 +901,7 @@ export default function CoachWorkspace() {
         // double send): nothing was sent, so undo the optimistic message and
         // hand the text back.
         setIsTyping(false)
+        pendingRef.current = null
         setMessages(prev => {
           const i = prev.findLastIndex(m => m.role === 'user')
           return i === -1 ? prev : prev.slice(0, i).concat(prev.slice(i + 1))
@@ -954,8 +976,13 @@ export default function CoachWorkspace() {
     const content = input.trim()
     const files = coachFiles.files
     if ((!content && !files.length) || isStreaming || isTyping || isEvaluating) return
-    if (wsRef.current?.readyState !== WebSocket.OPEN) return
+    if (wsRef.current?.readyState !== WebSocket.OPEN) {
+      setScoreNotice('Not connected to the coach right now, so nothing was sent. Reconnecting; your message is still in the box.')
+      return
+    }
     lastSentRef.current = content
+    pendingRef.current = { content, base: exchangesRef.current }
+    setScoreNotice(null)
     setMessages(prev => [...prev, { role: 'user', content, attachments: files.map(f => ({ name: f.name, data: f.data })) }])
     wsRef.current.send(JSON.stringify({ type: 'message', content, attachments: coachFiles.toWire() }))
     setInput('')

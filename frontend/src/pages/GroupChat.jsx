@@ -244,6 +244,18 @@ export default function GroupChat() {
   const [turnCount, setTurnCount]        = useState(0)
   const turnCountRef = useRef(0)
   useEffect(() => { turnCountRef.current = turnCount }, [turnCount])
+  // My prompt still waiting for its reply, and the completed exchanges the
+  // server reported when it was sent. A prompt the server refused (busy,
+  // waiting) or never received (the socket dropped) goes back in the box.
+  const exchangesRef = useRef(0)
+  const pendingRef = useRef(null)  // { content, base }
+  const unsend = (content) => {
+    setMessages(prev => {
+      const i = prev.findLastIndex(m => m.role === 'user' && m.isSelf)
+      return i !== -1 && prev[i].content === content ? prev.slice(0, i).concat(prev.slice(i + 1)) : prev
+    })
+    setInput(cur => cur || content)
+  }
   const [evalCollapsed, setEvalCollapsed] = useState(false)
   // Width of the left "Team chat" column; the coach column flexes to fill the rest.
   const [teamWidth, setTeamWidth]        = useState(300)
@@ -322,7 +334,17 @@ export default function GroupChat() {
   const handleWsMessage = useCallback((data) => {
     switch (data.type) {
       case 'session_init':
-        if (typeof data.turn_count === 'number') setTurnCount(data.turn_count)
+        if (typeof data.turn_count === 'number') {
+          setTurnCount(data.turn_count)
+          const p = pendingRef.current
+          pendingRef.current = null
+          if (p && data.turn_count <= p.base) {
+            unsend(p.content)
+            setWaitingNotice('The connection dropped before the coach got your last message, so it was not sent. It is back in the box; send it again.')
+            clearTimeout(waitingTimer.current)
+          }
+          exchangesRef.current = data.turn_count
+        }
         break
       case 'challenge_context': setChallengeContext(data.data); break
       case 'history':
@@ -357,6 +379,8 @@ export default function GroupChat() {
         break
       case 'done':
         setIsStreaming(false); setIsTyping(false)
+        exchangesRef.current += 1
+        pendingRef.current = null
         setMessages(prev => [...prev, { role: 'assistant', content: data.full_response || streamBuffer.current }])
         streamBuffer.current = ''; setStreaming('')
         break
@@ -377,13 +401,15 @@ export default function GroupChat() {
         break
       }
       case 'busy':
-        // Another teammate's turn is in flight; flash a brief notice.
+        // Another teammate's turn is in flight; nothing was sent.
+        if (pendingRef.current) { unsend(pendingRef.current.content); pendingRef.current = null }
         setBusyNotice(true)
         clearTimeout(busyTimer.current)
         busyTimer.current = setTimeout(() => setBusyNotice(false), 2500)
         break
       case 'waiting':
         // Strict group-only: not enough teammates online to message the coach.
+        if (pendingRef.current) { unsend(pendingRef.current.content); pendingRef.current = null }
         setWaitingNotice(`Waiting for teammates — at least ${data.needed} must be online to message the coach (${data.present} here now).`)
         clearTimeout(waitingTimer.current)
         waitingTimer.current = setTimeout(() => setWaitingNotice(''), 4500)
@@ -483,7 +509,14 @@ export default function GroupChat() {
   const handleSend = useCallback(() => {
     const content = input.trim()
     if (!content || isStreaming || isTyping || isEvaluating || sessionEnded) return
-    if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return
+    if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) {
+      setWaitingNotice('Not connected to the coach right now, so nothing was sent. Reconnecting; your message is still in the box.')
+      clearTimeout(waitingTimer.current)
+      waitingTimer.current = setTimeout(() => setWaitingNotice(''), 4500)
+      return
+    }
+    pendingRef.current = { content, base: exchangesRef.current }
+    setWaitingNotice('')
     // Optimistically render our own prompt (server won't echo it back to us).
     setMessages(prev => [...prev, { role: 'user', content, senderName: myName, isSelf: true }])
     wsRef.current.send(JSON.stringify({ type: 'message', content, attachments: [] }))
