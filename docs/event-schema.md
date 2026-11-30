@@ -1,10 +1,22 @@
 # Study event schema
 
-**Schema version: 1.1.0** — echoed as `schema_version` in API responses. Any
+**Schema version: 1.4.0** — echoed as `schema_version` in API responses. Any
 change to a field's meaning is a version bump, not a silent edit.
 
 Changes since 1.0.0 (all additive): the `group_chat.message` action, the
 `team_chat_logging` key in `condition`, and the export's `team_chat` section.
+
+Changes in 1.2.0 (additive): `group_chat.message` events for a message that
+carried files add `attachments`, `attachment_bytes` and `attachment_types`.
+Text-only messages log exactly as in 1.1.0.
+
+Changes in 1.3.0 (additive): two `system` events on `target = artifact` for an
+instructor's intervention, `session_ended_by_instructor` and `session_reopened`.
+
+Changes in 1.4.0 (additive): `coach.transcripts_viewed_by_instructor`, written
+each time an instructor opens a team session's coach chats. Only possible on an
+assignment whose "Instructors can read coach chats" setting was on before any
+team started.
 
 One table, `study_events`, holds every action in a collaborative-study session
 in a single total order. It is append-only. Nothing in it is ever updated or
@@ -64,12 +76,15 @@ Three properties follow, and they are structural rather than conventional:
 | `section_expand` | A person expands one section. **The finest-grained read, and the one that makes "did they look at Sam's step 2?" answerable.** | `section_key` | permanent |
 | `dwell` | Time a section was expanded. | `section_key`, `duration_ms` | **may be downsampled or expired** |
 | `read_by_coach` | The artifact was injected into a student's coach prompt. `actor_kind = coach`, attributed to that student. Never merged into human opens. | `section_keys` | permanent |
+| `session_ended_by_instructor` | Since 1.3.0. The instructor ended the session from Submissions (`end_reason = instructor`). `actor_kind = system`, `actor_user_id` is the instructor. Both instructor events are written with `consent_research = true`: they name no student, and taking consent from the instructor would keep them out of every consented export. | — | permanent |
+| `session_reopened` | Since 1.3.0. The instructor reopened an ended session: its submission was withdrawn and the team could write again. Everything the reopen cleared on the session row is kept here, and for a graded submission the grade it discarded, which the instructor sees again when regrading. `actor_kind = system`, `actor_user_id` is the instructor. | `end_reason`, `completed_at`, `had_submission`, `discarded_grade`, `time_limit_minutes`, `new_time_limit_minutes`; when `discarded_grade`, also `discarded_score`, `discarded_feedback`, `discarded_graded_at` (these three are never exported) | permanent |
 
 ### `target = coach`
 
 | Action | Emitted when | Payload |
 |---|---|---|
 | `turn` | A completed coach turn is persisted. | `turn`, `pei` |
+| `transcripts_viewed_by_instructor` | Since 1.4.0. An instructor opened the team session's private coach chats from Submissions. `actor_kind = system`, `actor_user_id` is the instructor, `consent_research = true` (it names no student and carries no chat text). | `students` (how many chats were shown) |
 
 ### `target = verification` (Phase 5)
 
@@ -135,9 +150,10 @@ Whether team discussion enters the research record is the PI's decision
 
 | Action | Emitted when | Payload |
 |---|---|---|
-| `message` | A student sends a team-chat message in the collaborative workspace (`/ws/coach`). `ref_id` is the `group_chat_messages.id`. | `chars`, `words`, `content_logged` |
+| `message` | A student sends a team-chat message in the collaborative workspace (`/ws/coach`). `ref_id` is the `group_chat_messages.id`. | `chars`, `words`, `content_logged`; since 1.2.0, when files were shared with the message, also `attachments` (count), `attachment_bytes` (total) and `attachment_types` (sorted MIME types) |
 
-The text never enters `payload`, in either mode. The export pseudonymises ids
+The text never enters `payload`, in either mode, and neither do shared files:
+their bytes stay in `group_chat_attachments`, which the export does not read. The export pseudonymises ids
 inside payloads but does not scrub them, so text there would leak; it is joined
 and scrubbed at export time instead. And because the mode is written onto each
 event, switching an assignment from `metadata` to `content` later includes only

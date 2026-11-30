@@ -54,13 +54,15 @@ function DimBar({ code, value = 0 }) {
   const pct = Math.min(100, value)
   return (
     <div className="mb-[14px]">
-      <div className="flex items-center gap-[10px] mb-[4px]">
+      {/* Same layout as the Workspace: the info icon gets its own column just
+          before the score, so the five icons line up. */}
+      <div className="flex items-center gap-[8px] mb-[4px]">
         <div className="flex items-center gap-[6px] flex-1 min-w-0">
           <span className="text-[11px] font-bold font-mono px-1.5 py-0.5 rounded flex-shrink-0" style={{ color: meta.color, background: `${meta.color}15`, border: `1px solid ${meta.color}30` }}>{code}</span>
           <span className="text-[12px] text-[#4A4440] font-medium truncate">{meta.label}</span>
-          <InfoIcon text={meta.description} />
         </div>
-        <div className="text-[12px] font-bold text-[#4A4440] w-8 text-right flex-shrink-0">{Math.round(value)}</div>
+        <InfoIcon text={meta.description} className="flex-shrink-0" />
+        <div className="text-[12px] font-bold text-[#4A4440] w-7 text-right flex-shrink-0 tabular-nums">{Math.round(value)}</div>
       </div>
       <div className="flex-1 h-[6px] bg-[#F7F3EE] rounded-full border border-[#E7E0D8] overflow-hidden">
         <div className="h-full rounded-full prog-fill" style={{ width: `${pct}%`, background: meta.color }} />
@@ -132,9 +134,14 @@ function EvalSidebar({ evalData, isEvaluating, turnCount, collapsed, onToggle, s
         <ScoreNotice message={scoreNotice} />
         <div className="bg-[#FDFCFB] border border-[#E7E0D8] rounded-[14px] p-5 text-center" style={{ borderWidth: '1.5px' }}>
           <PeiRing pei={pei} />
-          <div className="flex items-center justify-center gap-2 mb-1.5">
-            <span className="text-[11px] font-bold px-[10px] py-[3px] rounded-[20px]" style={{ background: scoreBg(pei), color: scoreColor(pei) }}>{scoreLabel(pei)}</span>
-            <InfoIcon text={PEI_INFO.description} />
+          {/* Pill centred on its own; the info icon hangs off its right edge. */}
+          <div className="flex justify-center mb-1.5">
+            <div className="relative inline-flex items-center">
+              <span className="text-[11px] font-bold px-[10px] py-[3px] rounded-[20px]" style={{ background: scoreBg(pei), color: scoreColor(pei) }}>{scoreLabel(pei)}</span>
+              <span className="absolute left-full top-0 bottom-0 ml-2 flex items-center">
+                <InfoIcon text={PEI_INFO.description} />
+              </span>
+            </div>
           </div>
           {classification !== '-' && <div className="text-[12px] text-[#9A948E]">{classification} · {leadStatus}</div>}
         </div>
@@ -237,6 +244,18 @@ export default function GroupChat() {
   const [turnCount, setTurnCount]        = useState(0)
   const turnCountRef = useRef(0)
   useEffect(() => { turnCountRef.current = turnCount }, [turnCount])
+  // My prompt still waiting for its reply, and the completed exchanges the
+  // server reported when it was sent. A prompt the server refused (busy,
+  // waiting) or never received (the socket dropped) goes back in the box.
+  const exchangesRef = useRef(0)
+  const pendingRef = useRef(null)  // { content, base }
+  const unsend = (content) => {
+    setMessages(prev => {
+      const i = prev.findLastIndex(m => m.role === 'user' && m.isSelf)
+      return i !== -1 && prev[i].content === content ? prev.slice(0, i).concat(prev.slice(i + 1)) : prev
+    })
+    setInput(cur => cur || content)
+  }
   const [evalCollapsed, setEvalCollapsed] = useState(false)
   // Width of the left "Team chat" column; the coach column flexes to fill the rest.
   const [teamWidth, setTeamWidth]        = useState(300)
@@ -315,7 +334,17 @@ export default function GroupChat() {
   const handleWsMessage = useCallback((data) => {
     switch (data.type) {
       case 'session_init':
-        if (typeof data.turn_count === 'number') setTurnCount(data.turn_count)
+        if (typeof data.turn_count === 'number') {
+          setTurnCount(data.turn_count)
+          const p = pendingRef.current
+          pendingRef.current = null
+          if (p && data.turn_count <= p.base) {
+            unsend(p.content)
+            setWaitingNotice('The connection dropped before the coach got your last message, so it was not sent. It is back in the box; send it again.')
+            clearTimeout(waitingTimer.current)
+          }
+          exchangesRef.current = data.turn_count
+        }
         break
       case 'challenge_context': setChallengeContext(data.data); break
       case 'history':
@@ -350,6 +379,8 @@ export default function GroupChat() {
         break
       case 'done':
         setIsStreaming(false); setIsTyping(false)
+        exchangesRef.current += 1
+        pendingRef.current = null
         setMessages(prev => [...prev, { role: 'assistant', content: data.full_response || streamBuffer.current }])
         streamBuffer.current = ''; setStreaming('')
         break
@@ -370,13 +401,15 @@ export default function GroupChat() {
         break
       }
       case 'busy':
-        // Another teammate's turn is in flight; flash a brief notice.
+        // Another teammate's turn is in flight; nothing was sent.
+        if (pendingRef.current) { unsend(pendingRef.current.content); pendingRef.current = null }
         setBusyNotice(true)
         clearTimeout(busyTimer.current)
         busyTimer.current = setTimeout(() => setBusyNotice(false), 2500)
         break
       case 'waiting':
         // Strict group-only: not enough teammates online to message the coach.
+        if (pendingRef.current) { unsend(pendingRef.current.content); pendingRef.current = null }
         setWaitingNotice(`Waiting for teammates — at least ${data.needed} must be online to message the coach (${data.present} here now).`)
         clearTimeout(waitingTimer.current)
         waitingTimer.current = setTimeout(() => setWaitingNotice(''), 4500)
@@ -438,6 +471,8 @@ export default function GroupChat() {
       setConnStatus('disconnected'); setIsStreaming(false); setIsTyping(false); setIsEvaluating(false)
       if (e.code === 4001) { handleLogout(); return }
       if (e.code === 4003) { setConnStatus('error'); return } // not a member — don't retry
+      // This team works in the private-coach workspace with the shared document.
+      if (e.code === 4006) { navigate(`/coach/${groupId}`, { replace: true }); return }
       if (sessionEndedRef.current) return
       reconnectTimer.current = setTimeout(connect, 3000)
     }
@@ -474,7 +509,14 @@ export default function GroupChat() {
   const handleSend = useCallback(() => {
     const content = input.trim()
     if (!content || isStreaming || isTyping || isEvaluating || sessionEnded) return
-    if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return
+    if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) {
+      setWaitingNotice('Not connected to the coach right now, so nothing was sent. Reconnecting; your message is still in the box.')
+      clearTimeout(waitingTimer.current)
+      waitingTimer.current = setTimeout(() => setWaitingNotice(''), 4500)
+      return
+    }
+    pendingRef.current = { content, base: exchangesRef.current }
+    setWaitingNotice('')
     // Optimistically render our own prompt (server won't echo it back to us).
     setMessages(prev => [...prev, { role: 'user', content, senderName: myName, isSelf: true }])
     wsRef.current.send(JSON.stringify({ type: 'message', content, attachments: [] }))
@@ -614,8 +656,8 @@ export default function GroupChat() {
             {challengeContext && (
               <div className="px-6 pt-4">
                 <div className="bg-[#FDFCFB] border border-[#E7E0D8] rounded-[12px] p-4" style={{ borderWidth: '1.5px' }}>
-                  <div className="text-[11px] font-bold text-[#9A948E] uppercase tracking-[0.7px] mb-1">Goal</div>
-                  <div className="text-[13px] text-[#4A4440] leading-[1.6]">{challengeContext.goal || challengeContext.brief}</div>
+                  <div className="text-[11px] font-bold text-[#9A948E] uppercase tracking-[0.7px] mb-1">{challengeContext.description ? 'Task' : 'Goal'}</div>
+                  <div className="text-[13px] text-[#4A4440] leading-[1.6] whitespace-pre-wrap max-h-[30vh] overflow-y-auto">{challengeContext.description || challengeContext.goal || challengeContext.brief}</div>
                 </div>
               </div>
             )}

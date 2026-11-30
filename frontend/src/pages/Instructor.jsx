@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react'
 import { useNavigate, useLocation } from 'react-router-dom'
 import Sidebar from '../components/Sidebar'
 import GroupTeamManager from '../components/GroupTeamManager'
+import TeamSubmissionsPanel from '../components/TeamSubmissionsPanel'
 import CorpusManager from '../components/CorpusManager'
 import SectionsEditor, { sectionsProblem } from '../components/SectionsEditor'
 import { API_URL, authHeaders, formatApiErrorDetail, readApiError, clearSession } from '../lib/api'
@@ -80,6 +81,8 @@ function StudySettings({ cc, onSaved }) {
   // Turn after which one graded revision is required; '' = no revision step.
   const [revisionTurn, setRevisionTurn] = useState(cc.require_revision_on_turn ?? '')
   const [teamChatLogging, setTeamChatLogging] = useState(cc.team_chat_logging || 'off')
+  const [requireAllReady, setRequireAllReady] = useState(!!cc.require_all_ready)
+  const [readsCoach, setReadsCoach] = useState(!!cc.instructor_reads_coach)
   const [saving, setSaving] = useState(false)
   const [msg, setMsg] = useState(null)
 
@@ -92,6 +95,8 @@ function StudySettings({ cc, onSaved }) {
         body: JSON.stringify({ study_arm: arm, coach_prominence: prominence,
                                verification_policy: verification,
                                team_chat_logging: teamChatLogging,
+                               require_all_ready: requireAllReady,
+                               instructor_reads_coach: readsCoach,
                                require_revision_on_turn: revisionTurn === '' ? null : Number(revisionTurn) }),
       })
       if (r.ok) { setMsg('Saved.'); onSaved?.(await r.json()) }
@@ -174,6 +179,30 @@ function StudySettings({ cc, onSaved }) {
               changing this later never adds text from earlier messages.
             </div>
           )}
+          <div style={row}>
+            <span style={lbl}>Handing in</span>
+            <label style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '12px', color: '#4A4440' }}>
+              <input type="checkbox" checked={requireAllReady} onChange={e => setRequireAllReady(e.target.checked)} />
+              Every teammate must mark the document ready
+            </label>
+          </div>
+          <div style={{ fontSize: '11px', color: '#9A948E', lineHeight: 1.6, margin: '-2px 0 8px 160px' }}>
+            {requireAllReady
+              ? 'No one student can submit for the team. The timer, or you from Submissions, can still end a session.'
+              : 'Any student can submit the document for the whole team without waiting for the others.'}
+          </div>
+          <div style={row}>
+            <span style={lbl}>Coach chats</span>
+            <label style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '12px', color: '#4A4440' }}>
+              <input type="checkbox" checked={readsCoach} onChange={e => setReadsCoach(e.target.checked)} />
+              Instructors can read each student's coach chat
+            </label>
+          </div>
+          <div style={{ fontSize: '11px', color: '#9A948E', lineHeight: 1.6, margin: '-2px 0 8px 160px' }}>
+            {readsCoach
+              ? 'Students are told their instructor can read their coach chat. Only use this once the consent notice covers it. Every time you open a chat it is logged.'
+              : 'Students are told their coach chat is private to them. This can only be turned on before any team starts.'}
+          </div>
         </>
       )}
 
@@ -250,6 +279,7 @@ export default function Instructor() {
   const [createTeamMin, setCreateTeamMin] = useState(2)
   const [createTeamMax, setCreateTeamMax] = useState(4)
   const [manageTeamsId, setManageTeamsId] = useState(null)
+  const [submissionsId, setSubmissionsId] = useState(null)
   const [studySettingsId, setStudySettingsId] = useState(null)
   const [createMsg, setCreateMsg] = useState('')
   const [creating, setCreating] = useState(false)
@@ -565,6 +595,7 @@ export default function Instructor() {
             key: (s.key || '').trim(),
             title: (s.title || '').trim(),
             prompt: (s.prompt || '').trim(),
+            target_words: s.target_words === '' || s.target_words == null ? null : Number(s.target_words),
           })),
           ...(editFeed.length ? { feed_enabled_by_session: editFeed } : {}),
         }),
@@ -671,6 +702,7 @@ export default function Instructor() {
             key: (s.key || '').trim(),
             title: (s.title || '').trim(),
             prompt: (s.prompt || '').trim(),
+            target_words: s.target_words === '' || s.target_words == null ? null : Number(s.target_words),
           })),
         }),
       })
@@ -1718,6 +1750,17 @@ export default function Instructor() {
                                             {manageTeamsId === c.id ? 'Hide teams' : 'Manage teams'}
                                           </button>
                                         )}
+                                        {c.mode === 'group' && !isDemo && (
+                                          <button
+                                            type="button"
+                                            onClick={() => setSubmissionsId(submissionsId === c.id ? null : c.id)}
+                                            style={submissionsId === c.id
+                                              ? { ...btnSm, background: '#16120E', color: '#fff', borderColor: '#16120E' }
+                                              : btnSm}
+                                          >
+                                            {submissionsId === c.id ? 'Hide submissions' : 'Submissions'}
+                                          </button>
+                                        )}
                                       </>
                                     )}
                                     <button
@@ -1750,6 +1793,9 @@ export default function Instructor() {
                                     )}
                                   </div>
                                 </div>
+                                {c.mode === 'group' && !isDemo && submissionsId === c.id && (
+                                  <TeamSubmissionsPanel classroomId={selectedId} challengeId={c.id} />
+                                )}
                                 {c.mode === 'group' && !isDemo && manageTeamsId === c.id && (
                                   <GroupTeamManager classroomId={selectedId} challengeId={c.id}
                                                     verificationPolicy={c.verification_policy} />

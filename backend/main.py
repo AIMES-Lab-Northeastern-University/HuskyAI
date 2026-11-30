@@ -1,8 +1,10 @@
 import os
 import io
+import zipfile
 import re
 import json
 import base64
+from urllib.parse import quote
 import asyncio
 import logging
 import weakref
@@ -13,27 +15,42 @@ from pathlib import Path
 from dotenv import load_dotenv
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect, Query, Depends, HTTPException, Response
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from google import genai
 from google.genai import types
 import openai
 from evaluator_v3 import evaluate_conversation_v3 as evaluate_conversation
 from session_analysis import analyze_session
-from sqlalchemy import select, update, func
+from sqlalchemy import select, update, delete, func
 from sqlalchemy.exc import IntegrityError
 
-from database import init_db, startup_lock, lock_for_create, AsyncSessionLocal, Conversation, Message, Attachment, EvalResult, Challenge, UserChallengeSession, User, GroupChallenge, GroupMember, GroupSession, ClassroomChallenge, GroupChatMessage, Classroom, ClassroomMembership
+from database import init_db, startup_lock, lock_for_create, AsyncSessionLocal, Conversation, Message, Attachment, EvalResult, Challenge, UserChallengeSession, User, GroupChallenge, GroupMember, GroupSession, ClassroomChallenge, GroupChatMessage, Classroom, ClassroomMembership, GroupChatAttachment, ReviewReadyMark, TeamSubmission
 from group_room import RedisUnavailable, rooms
 from events import log_event
 import artifacts
 import coordination
+from pdf_render import pdf_safe as _pdf_safe, pei_rgb as _pei_rgb, render_message_body as _render_message_body
+from submissions import (
+    coach_session_summary as _coach_session_summary,
+    private_coach_conversations as _private_coach_conversations,
+    router as submissions_router,
+    team_router as submissions_team_router,
+    record_submission,
+    refresh_ai_score,
+    _section_writers,
+)
+from document_checks import document_checks
+from groups import _members_payload
+from challenges import _assert_user_manages_classroom, session_guidance
+from types import SimpleNamespace
 from rate_limit import close_rate_limit_clients
 from study_policy import resolve_for_group_session
 
 # Version of the study event schema (docs/event-schema.md). Echoed in research
 # responses so an exported dataset is interpretable against a fixed spec.
-STUDY_SCHEMA_VERSION = "1.1.0"
+STUDY_SCHEMA_VERSION = "1.4.0"
 from auth import router as auth_router, resolve_token_user_id, pwd_context
+import study_mode
 from challenges import router as challenges_router, seed_challenges, get_current_user, get_db
 from classrooms import router as classrooms_router, seed_demo_classroom, seed_pilot_classroom
 from admin import router as admin_router
@@ -108,7 +125,10 @@ async def seed_dev_platform_admin() -> None:
 api_key = os.getenv("GOOGLE_API_KEY", "")
 if not api_key:
     log.warning("GOOGLE_API_KEY is not set — requests will fail")
-client = genai.Client(api_key=api_key)
+# Pinned to v1beta: system_instruction ("developer instruction") is refused on
+# v1, and newer google-genai releases default to v1, so an unpinned install
+# would break every chat turn with a 400.
+client = genai.Client(api_key=api_key, http_options=types.HttpOptions(api_version="v1beta"))
 
 # Explicit OpenAI client for document-citation retrieval (separate from Gemini
 # chat above). Instantiated here rather than relying on OPENAI_API_KEY being
@@ -260,6 +280,9 @@ app.include_router(verification_router)
 app.include_router(contested_router)
 app.include_router(research_export_router)
 app.include_router(group_teams_router)
+app.include_router(submissions_router)
+app.include_router(submissions_team_router)
+app.include_router(study_mode.study_router)
 
 BASE_SYSTEM_PROMPT = (
     "You are an expert AI tutor helping students develop their AI prompting and reasoning skills. "
@@ -327,10 +350,20 @@ def _att_field(att: dict, *keys: str) -> str:
     return ""
 
 
+# A .docx is a zip, and only its compressed size is capped on upload. A
+# crafted one can expand to gigabytes when python-docx unpacks it, so the
+# uncompressed sizes are checked first. zipfile stops reading at the declared
+# size, so an entry that lies about it fails its CRC check instead of growing.
+_MAX_DOCX_UNCOMPRESSED_BYTES = 50 * 1024 * 1024
+
+
 def _extract_docx_text(raw: bytes) -> str:
     """Pull visible text (paragraphs + tables) from .docx bytes via python-docx."""
     import docx  # imported lazily so the dep is only needed when a .docx arrives
 
+    with zipfile.ZipFile(io.BytesIO(raw)) as z:
+        if sum(i.file_size for i in z.infolist()) > _MAX_DOCX_UNCOMPRESSED_BYTES:
+            raise ValueError("document expands beyond the size limit")
     document = docx.Document(io.BytesIO(raw))
     parts = [p.text for p in document.paragraphs if p.text.strip()]
     for table in document.tables:
@@ -513,12 +546,20 @@ async def _enforce_chat_attachment_caps(conversation_id: str, attachments: list)
                 func.coalesce(func.sum(Attachment.size_bytes), 0),
             ).where(Attachment.conversation_id == conversation_id)
         )).one()
-    used_count, used_bytes = int(row[0]), int(row[1])
+    return _cap_attachments(
+        int(row[0]), int(row[1]), attachments,
+        size_of=lambda att: (len(att.get("data", "") or "") * 3) // 4,
+        name_of=lambda att: _att_field(att, "filename", "name") or "file",
+    )
 
+
+def _cap_attachments(used_count: int, used_bytes: int, attachments: list, *, size_of, name_of):
+    """Admit attachments while the running file count and bytes stay under the
+    per-chat caps, given what the chat already holds. Returns (kept, rejected)."""
     kept, rejected = [], []
     for att in attachments:
-        name = _att_field(att, "filename", "name") or "file"
-        approx = (len(att.get("data", "") or "") * 3) // 4
+        name = name_of(att)
+        approx = size_of(att)
         if used_count + 1 > _MAX_CHAT_ATTACH_COUNT:
             rejected.append({"name": name, "reason": f"chat limit reached (max {_MAX_CHAT_ATTACH_COUNT} files per chat)"})
             continue
@@ -645,15 +686,22 @@ async def _build_gemini_history(conversation_history: list) -> list:
     return history
 
 
-async def _save_turn(conversation_id: str, user_msg: str, assistant_msg: str, eval_data: dict, turn_num: int, attachments=None, condition: dict | None = None, is_graded_revision: bool = False) -> str | None:
+async def _save_turn(conversation_id: str, user_msg: str, assistant_msg: str, eval_data: dict, turn_num: int, attachments=None, condition: dict | None = None, is_graded_revision: bool = False, sent_at: tuple | None = None) -> str | None:
     """Persist one turn. Returns the EvalResult id, or None if the save failed.
-    A failed evaluation (eval_failed) is saved with NULL scores as "pending"."""
+    A failed evaluation (eval_failed) is saved with NULL scores as "pending".
+
+    `sent_at` = (when the user message arrived, when the reply finished): the
+    messages' created_at, so they record when each was sent rather than when
+    the turn was saved (after the evaluation). Omitted, both default to now."""
     score_pending = bool(eval_data.get("eval_failed"))
+    user_at, assistant_at = sent_at or (None, None)
     try:
         async with AsyncSessionLocal() as db:
-            user_message = Message(conversation_id=conversation_id, role="user", content=user_msg)
+            user_message = Message(conversation_id=conversation_id, role="user", content=user_msg,
+                                   **({"created_at": user_at} if user_at else {}))
             db.add(user_message)
-            db.add(Message(conversation_id=conversation_id, role="assistant", content=assistant_msg))
+            db.add(Message(conversation_id=conversation_id, role="assistant", content=assistant_msg,
+                           **({"created_at": assistant_at} if assistant_at else {})))
             # Persist uploaded files, linked to this user message, so they survive
             # reconnects/refreshes and can be replayed when the conversation resumes.
             if attachments:
@@ -875,6 +923,8 @@ async def _finalize_session(conversation_id: str) -> float | None:
                     ucs.session_analysis = _pending_blob()
                     schedule_analysis = True
             await db.commit()
+            if ucs:
+                await study_mode.advance_if_block_done(ucs.user_id, ucs.challenge_id)
             if missed_revision_turn is not None:
                 await _log_feed_event(conversation_id, "revision.missed",
                                       {"after_turn": missed_revision_turn,
@@ -885,6 +935,39 @@ async def _finalize_session(conversation_id: str) -> float | None:
     except Exception as e:
         log.error(f"Failed to finalize session: {e}")
         return None
+
+
+# Study mode finishes overdue participant sessions through the same path.
+study_mode.register_finalizer(_finalize_session)
+
+
+async def _study_deadline_watchdog(websocket: WebSocket, conversation_id: str,
+                                   deadline: datetime) -> None:
+    """Study participants only: finish the task at its deadline from the server
+    side, so the cap holds even if the browser never asks (a throttled
+    background tab, a stopped script), and tell the open socket."""
+    try:
+        await asyncio.sleep(max(0.0, (deadline - datetime.utcnow()).total_seconds()))
+        # Finished meanwhile (another tab, the challenge page): _finalize_session
+        # would re-stamp completed_at, so leave it alone.
+        if not await _solo_session_completed(conversation_id):
+            await _finalize_session(conversation_id)
+        await websocket.send_text(json.dumps({"type": "session_ended"}))
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:
+        log.debug(f"study deadline watchdog for {conversation_id}: {e}")
+
+
+def _team_challenge_context(session_data: dict) -> dict:
+    """The "Task" a team workspace shows: the instructor's problem statement,
+    plus the session's goal, brief and starter question unless those are still
+    the generic defaults."""
+    return {
+        "title": session_data.get("title"),
+        "description": session_data.get("challenge_description") or None,
+        **session_guidance(session_data),
+    }
 
 
 async def _build_system_prompt(challenge_id: str | None, session_num: int | None) -> tuple[str, dict | None]:
@@ -902,10 +985,12 @@ async def _build_system_prompt(challenge_id: str | None, session_num: int | None
                 idx = 0
             sd = ch.sessions_data[idx]
             extra = sd.get("system_prompt_extra", "")
+            description = (ch.description or "").strip()
             prompt = (
                 f"You are an expert AI tutor coaching a student through the following challenge:\n\n"
                 f"CHALLENGE: {ch.title}\n"
-                f"SESSION {idx + 1}: {sd['title']}\n"
+                + (f"PROBLEM STATEMENT:\n{description}\n\n" if description else "")
+                + f"SESSION {idx + 1}: {sd['title']}\n"
                 f"GOAL: {sd['goal']}\n\n"
                 f"CONTEXT FOR THIS SESSION:\n{sd['brief']}\n\n"
                 f"YOUR COACHING ROLE:\n{extra}\n\n"
@@ -913,12 +998,29 @@ async def _build_system_prompt(challenge_id: str | None, session_num: int | None
                 f"Guide the student to think through the problem rather than just giving answers. "
                 f"Ask probing questions. Celebrate good reasoning explicitly."
             )
-            return prompt, sd
+            # A copy, so the cached challenge row is never mutated; the team
+            # workspaces show the description as the task.
+            return prompt, {**sd, "challenge_description": description}
     except Exception as e:
         log.error(f"Failed to build challenge system prompt: {e}")
         return BASE_SYSTEM_PROMPT, None
 
 
+def _study_feed_gate(resolve):
+    """Study participants (flag on only) see the feed only where their
+    session's snapshotted block allows it. Wraps the resolver so the on-time
+    turn, the late score and the give-up notice all inherit the same answer."""
+    async def gated(user_id, challenge_id, session_num):
+        policy, feed_enabled, revision_turn = await resolve(user_id, challenge_id, session_num)
+        gate = await study_mode.solo_gate(user_id, challenge_id, session_num)
+        if gate is not None and not gate.visible:
+            feed_enabled = False
+        return policy, feed_enabled, revision_turn
+    gated.__doc__ = resolve.__doc__
+    return gated
+
+
+@_study_feed_gate
 async def _resolve_solo_study_config(user_id: str, challenge_id: str | None,
                                      session_num: int | None) -> tuple:
     """(CoachPolicy, feed_enabled, revision_turn) for a solo/control session.
@@ -1191,6 +1293,13 @@ async def _apply_late_score(eval_id: str, result: dict) -> None:
                 if ucs and ucs.status != "completed" and (ucs.best_pei is None or pei > ucs.best_pei):
                     ucs.best_pei = float(pei)
         await db.commit()
+        if conv is not None and pei is not None and conv.kind == "coach_private":
+            gs = await db.get(GroupSession, conv.group_session_id)
+            if gs is not None and gs.status == "completed":
+                try:
+                    await refresh_ai_score(db, gs)
+                except Exception as e:
+                    log.error(f"[RESCORE] could not refresh the submission score: {e}")
     log.info(f"[RESCORE] turn {turn} of {conversation_id[:8]} scored late: PEI={pei}")
     await _deliver_late_score(conversation_id, turn, result)
 
@@ -1221,6 +1330,9 @@ async def _deliver_late_score(conversation_id: str, turn: int, result: dict) -> 
     policy, feed_enabled, revision_turn = await _resolve_solo_study_config(
         ctx["user_id"], ctx["challenge_id"], ctx["session_number"])
     condition = policy.as_condition()
+    late_gate = await study_mode.solo_gate(ctx["user_id"], ctx["challenge_id"], ctx["session_number"])
+    if late_gate is not None:
+        condition.update(late_gate.condition_fields())
     # A revision can only open in a session that is still running: after the
     # end (e.g. the timer, which already logged revision.missed) it cannot.
     opens_revision = (revision_turn is not None and turn == revision_turn and feed_enabled
@@ -1373,7 +1485,8 @@ async def _fresh_history(conversation_id: str, current: list[dict]) -> list[dict
         return current
 
 
-async def _can_play_solo(user_id: str, challenge_id: str) -> bool | None:
+async def _can_play_solo(user_id: str, challenge_id: str | None,
+                         session_num: int | None = None) -> bool | None:
     """True/False from the access rule; None when it could not be checked.
 
     A failed check (a pooler blip, say) is not a refusal: the client treats
@@ -1381,12 +1494,15 @@ async def _can_play_solo(user_id: str, challenge_id: str) -> bool | None:
     allowed in. The caller closes with a retryable code instead."""
     try:
         from challenges import _can_play_challenge, _challenge_access_sets
+        if not challenge_id:
+            # Only asked with study mode on: a participant chats only inside a task.
+            return await study_mode.active_participant(user_id) is None
         async with AsyncSessionLocal() as db:
             ch = await db.get(Challenge, challenge_id)
             if ch is None:
                 return False
             _, _, is_admin = await _challenge_access_sets(db, user_id)
-            return await _can_play_challenge(db, user_id, challenge_id, ch, is_admin)
+            return await _can_play_challenge(db, user_id, challenge_id, ch, is_admin, session_num)
     except Exception as e:
         log.error(f"could not check access to challenge {challenge_id}: {e}")
         return None
@@ -1452,8 +1568,8 @@ async def websocket_endpoint(
     # anything about the challenge is loaded: without it, any signed-in user
     # with a challenge id could open a chat on it and be sent its brief, goal
     # and coaching prompt, whether or not it was ever assigned to them.
-    if challenge_id:
-        allowed = await _can_play_solo(user_id, challenge_id)
+    if challenge_id or study_mode.study_mode_enabled():
+        allowed = await _can_play_solo(user_id, challenge_id, session_num)
         if allowed is None:
             # 1013 = try again later; the client reconnects on anything but 4001/4003.
             await websocket.close(code=1013, reason="Could not check access; retrying")
@@ -1463,12 +1579,34 @@ async def websocket_endpoint(
             return
 
     system_prompt, session_data = await _build_system_prompt(challenge_id, session_num)
-    chat_config = types.GenerateContentConfig(system_instruction=system_prompt)
 
     study_policy_, feed_enabled, revision_turn = await _resolve_solo_study_config(
         user_id, challenge_id, session_num
     )
     study_condition = study_policy_.as_condition()
+    study_gate = await study_mode.solo_gate(user_id, challenge_id, session_num)
+    if study_gate is not None:
+        study_condition.update(study_gate.condition_fields())
+        # Lucy's design picks the prompt per task: the study tutor prompt
+        # (HuskyAI training), or the plain prompt (standard training; every
+        # post-test task, with its scripted error). Every
+        # other challenge keeps _build_system_prompt's prompt unchanged.
+        study_prompt = study_mode.study_system_prompt(
+            study_gate.participant, challenge_id, session_data)
+        if study_prompt is not None:
+            system_prompt = study_prompt
+        # Named on every event too, so the log says which version produced it
+        # without a join.
+        assignment = study_mode.assignment_of(study_gate.participant)
+        study_condition["study_phase"] = study_mode.phase_of(study_gate.participant, challenge_id)
+        study_condition["study_error_type"] = study_mode.error_type_for(
+            study_gate.participant, challenge_id)
+        study_condition["study_set_order"] = assignment.get("set_order")
+        study_condition["study_error_order"] = assignment.get("error_order")
+        # What produced this session's replies and scores, for the export.
+        study_condition["chat_model"] = study_mode.STUDY_CHAT_MODEL
+        study_condition["eval_version"] = study_mode.eval_version()
+    chat_config = types.GenerateContentConfig(system_instruction=system_prompt)
     # Resolved once per connection rather than per turn: a corpus cannot change
     # mid-session without a reconnect, and re-resolving each turn would add a
     # query to the hot path for a value that does not move.
@@ -1579,8 +1717,14 @@ async def websocket_endpoint(
                         session_min_turns = ucs.min_turns
                         session_started_at = ucs.started_at
                     if ucs and not ucs.conversation_id:
-                        ucs.conversation_id = conversation_id
-                        await db.commit()
+                        if study_gate is not None:
+                            # Participants: two first connects (a fast reconnect)
+                            # must not leave the turns in an unlinked conversation.
+                            conversation_id = await study_mode.link_conversation(
+                                db, ucs, conversation_id)
+                        else:
+                            ucs.conversation_id = conversation_id
+                            await db.commit()
                     if ucs and ucs.status != "completed":
                         from challenges import revision_owed
                         revision_owed_turn = await revision_owed(db, user_id, challenge_id, ucs)
@@ -1604,6 +1748,10 @@ async def websocket_endpoint(
         max(0, int((session_deadline - datetime.utcnow()).total_seconds()))
         if session_deadline else None
     )
+    if study_gate is not None and session_deadline:
+        # Rounded up for participants, so their countdown never ends before
+        # the server's deadline (see study_mode.remaining_seconds).
+        remaining_seconds = study_mode.remaining_seconds(session_deadline)
 
     scored_turns = 0
     if conversation_id:
@@ -1626,6 +1774,7 @@ async def websocket_endpoint(
             # What the minimum-turns rule counts: turns that got a score.
             "scored_turns": scored_turns,
             "revision_owed_after_turn": None if session_is_completed else revision_owed_turn,
+            **({"feedback_visible": feed_enabled} if study_gate is not None else {}),
         }))
 
     # Send session context to client immediately if challenge mode
@@ -1637,6 +1786,10 @@ async def websocket_endpoint(
                 "goal": session_data.get("goal"),
                 "brief": session_data.get("brief"),
                 "seed_question": session_data.get("seed_question"),
+                # Only Lucy's study tasks set it (a Markdown table brief);
+                # every other challenge sends exactly what it did before.
+                **({"brief_format": session_data["brief_format"]}
+                   if session_data.get("brief_format") else {}),
             }
         }))
 
@@ -1667,6 +1820,10 @@ async def websocket_endpoint(
     if conversation_id:
         _solo_sockets.setdefault(conversation_id, set()).add(websocket)
     solo_lock = _solo_turn_lock(conversation_id) if conversation_id else asyncio.Lock()
+    study_watchdog = None
+    if study_gate is not None and conversation_id and session_deadline and not session_is_completed:
+        study_watchdog = asyncio.create_task(
+            _study_deadline_watchdog(websocket, conversation_id, session_deadline))
 
     client_host = websocket.client.host if websocket.client else "unknown"
     mode = f"challenge={challenge_id}/session={session_num}" if challenge_id else "free"
@@ -1678,7 +1835,40 @@ async def websocket_endpoint(
     try:
         while True:
             raw = await websocket.receive_text()
+            # When the participant sent it: the message rows are written only
+            # after the reply and its evaluation, so their own time is late.
+            received_at = datetime.utcnow()
             data = json.loads(raw)
+
+            if data.get("type") == "study_panel":
+                # A participant hiding or reopening the feedback panel changes
+                # how much of the intervention they saw, so it is logged like
+                # the feed itself. Participants only; anyone else is ignored.
+                if study_gate is not None and conversation_id:
+                    is_open = data.get("open") is True
+                    reason = data.get("reason") if data.get("reason") in ("user", "auto_narrow") else "user"
+                    await _log_feed_event(
+                        conversation_id,
+                        "feed.panel_opened" if is_open else "feed.panel_collapsed",
+                        {"open": is_open, "reason": reason},
+                        condition=study_condition,
+                    )
+                continue
+
+            if data.get("type") == "study_panel_resize":
+                # A participant on a narrow screen resizing the feedback overlay:
+                # how much of the screen the feedback took. Participants only;
+                # anything that is not a pair of sane pixel counts is dropped.
+                if study_gate is not None and conversation_id:
+                    w, c = data.get("width_px"), data.get("container_px")
+                    if all(isinstance(v, int) and not isinstance(v, bool) and 0 < v <= 10000
+                           for v in (w, c)):
+                        await _log_feed_event(
+                            conversation_id, "feed.panel_resized",
+                            {"width_px": w, "container_px": c},
+                            condition=study_condition,
+                        )
+                continue
 
             if data.get("type") != "message":
                 log.debug(f"[WS] Ignoring non-message packet: type={data.get('type')}")
@@ -1829,6 +2019,7 @@ async def websocket_endpoint(
                     continue
 
                 conversation_history.append({"role": "assistant", "content": full_response})
+                responded_at = datetime.utcnow()
 
                 await websocket.send_text(json.dumps({
                     "type": "done",
@@ -1896,6 +2087,9 @@ async def websocket_endpoint(
                             conversation_id, user_content, full_response, eval_result, turn,
                             attachments, condition=study_condition,
                             is_graded_revision=is_revision,
+                            # Participants only: the study logs when each
+                            # message was sent; everyone else is unchanged.
+                            sent_at=(received_at, responded_at) if study_gate is not None else None,
                         )
                     if eval_failed and eval_id:
                         # Before notifying, for the same reason as the save above.
@@ -1979,6 +2173,8 @@ async def websocket_endpoint(
         if conversation_id:
             await _close_conversation(conversation_id)
     finally:
+        if study_watchdog is not None:
+            study_watchdog.cancel()
         if conversation_id:
             socks = _solo_sockets.get(conversation_id)
             if socks is not None:
@@ -2002,6 +2198,20 @@ async def _is_group_member(group_id: str, user_id: str) -> bool:
             )
         )
         return r.scalar_one_or_none() is not None
+
+
+async def _team_arm(group_id: str) -> str | None:
+    """The study arm of the assignment this team belongs to."""
+    async with AsyncSessionLocal() as db:
+        team = await db.get(GroupChallenge, group_id)
+        if not team or not team.classroom_id:
+            return None
+        return (await db.execute(
+            select(ClassroomChallenge.study_arm).where(
+                ClassroomChallenge.classroom_id == team.classroom_id,
+                ClassroomChallenge.challenge_id == team.challenge_id,
+            )
+        )).scalar_one_or_none()
 
 
 async def _group_team_min(group_id: str) -> int:
@@ -2134,22 +2344,128 @@ async def _load_group_history(conversation_id: str) -> list[dict]:
     return history
 
 
-async def _save_team_chat(group_id: str, user_id: str, content: str) -> tuple[str, str | None]:
-    """Persist one team-backchannel message. This stream is human-only — it is
-    never sent to Gemini or scored, and it enters the research record only under
-    the assignment's team_chat_logging setting (see _log_team_chat). Returns
-    (message id, created_at ISO string)."""
+# Files a student may share in team chat. Narrower than what the coach accepts:
+# a teammate opens these in the app's own origin, so anything a browser would
+# render as a page (HTML, SVG) is refused, and the download endpoint still
+# serves unknown types as opaque bytes.
+_TEAM_CHAT_MIME_BY_EXT = {
+    ".pdf": "application/pdf",
+    ".docx": _DOCX_MIME,
+    ".txt": "text/plain",
+    ".md": "text/markdown",
+    ".csv": "text/csv",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+}
+
+
+def _team_chat_files(attachments) -> tuple[list[dict], list[dict]]:
+    """Validate and decode team-chat attachments. The type comes from the
+    extension, never the client's claimed mime. Returns (files, rejected), each
+    file as {filename, mime_type, data: bytes}."""
+    kept, rejected = _sanitize_attachments(attachments)
+    files = []
+    for att in kept:
+        name = (_att_field(att, "filename", "name") or "file").strip()[:512]
+        ext = os.path.splitext(name)[1].lower()
+        mime = _TEAM_CHAT_MIME_BY_EXT.get(ext)
+        if mime is None:
+            rejected.append({"name": name, "reason": "file type not allowed in team chat"})
+            continue
+        try:
+            raw = base64.b64decode(att.get("data") or "", validate=True)
+        except (ValueError, TypeError):
+            rejected.append({"name": name, "reason": "could not read file"})
+            continue
+        if not raw:
+            rejected.append({"name": name, "reason": "file is empty"})
+            continue
+        files.append({"filename": name, "mime_type": mime, "data": raw})
+    return files, rejected
+
+
+async def _cap_team_chat_files(group_id: str, files: list[dict]) -> tuple[list[dict], list[dict]]:
+    """The per-chat file caps, counted over everything this team has shared."""
+    async with AsyncSessionLocal() as db:
+        row = (await db.execute(
+            select(
+                func.count(GroupChatAttachment.id),
+                func.coalesce(func.sum(GroupChatAttachment.size_bytes), 0),
+            ).where(GroupChatAttachment.group_id == group_id)
+        )).one()
+    return _cap_attachments(int(row[0]), int(row[1]), files,
+                            size_of=lambda f: len(f["data"]), name_of=lambda f: f["filename"])
+
+
+def _team_chat_file_meta(a) -> dict:
+    return {"id": a.id, "filename": a.filename, "mime_type": a.mime_type, "size_bytes": a.size_bytes}
+
+
+async def _save_team_chat(group_id: str, user_id: str, content: str,
+                          files: list[dict] | None = None) -> tuple[str, str | None, list[dict]]:
+    """Persist one team-backchannel message and any files shared with it. This
+    stream is human-only — it is never sent to Gemini or scored, and it enters
+    the research record only under the assignment's team_chat_logging setting
+    (see _log_team_chat). Returns (message id, created_at ISO string, file
+    metadata without the bytes)."""
     async with AsyncSessionLocal() as db:
         msg = GroupChatMessage(group_id=group_id, sender_user_id=user_id, content=content)
         db.add(msg)
+        await db.flush()
+        rows = [
+            GroupChatAttachment(message_id=msg.id, group_id=group_id, filename=f["filename"],
+                                mime_type=f["mime_type"], size_bytes=len(f["data"]), data=f["data"])
+            for f in files or []
+        ]
+        db.add_all(rows)
         await db.commit()
         await db.refresh(msg)
-        return msg.id, (msg.created_at.isoformat() if msg.created_at else None)
+        return (msg.id, (msg.created_at.isoformat() if msg.created_at else None),
+                [_team_chat_file_meta(a) for a in rows])
+
+
+async def _handle_team_chat(websocket, room, data: dict, group_id: str, user_id: str,
+                            my_name: str, before_notify=None) -> None:
+    """Validate, store and broadcast one team-chat message from either team
+    socket. The sender gets `team_chat_saved` back (their own copy is drawn
+    locally, and the broadcast excludes them) so their file chips can link to
+    the stored files. `before_notify(message_id, text, file_metadata)` runs
+    after the save and before anyone is told, for logging."""
+    content = (data.get("content") or "").strip()
+    files, rejected = _team_chat_files(data.get("attachments"))
+    if files:
+        files, over_cap = await _cap_team_chat_files(group_id, files)
+        rejected.extend(over_cap)
+    if rejected:
+        await websocket.send_text(json.dumps({"type": "team_chat_rejected", "files": rejected,
+                                              "client_id": data.get("client_id")}))
+    if not content and not files:
+        return
+    chat_id, created_at, meta = await _save_team_chat(group_id, user_id, content, files)
+    if before_notify is not None:
+        await before_notify(chat_id, content, meta)
+    await websocket.send_text(json.dumps({"type": "team_chat_saved", "client_id": data.get("client_id"),
+                                          "id": chat_id, "attachments": meta}))
+    await room.broadcast(
+        {
+            "type": "team_chat",
+            "id": chat_id,
+            "sender_user_id": user_id,
+            "sender_name": my_name,
+            "content": content,
+            "attachments": meta,
+            "created_at": created_at,
+        },
+        exclude=websocket,
+    )
 
 
 async def _log_team_chat(policy, group_session_id: str, user_id: str, message_id: str,
                          content: str, classroom_id: str | None, challenge_id: str | None,
-                         condition: dict) -> None:
+                         condition: dict, files: list[dict] | None = None) -> None:
     """One study event per team-chat message, when the assignment logs team chat.
 
     The payload is metadata only — length, never text — in both modes. Under
@@ -2173,6 +2489,14 @@ async def _log_team_chat(policy, group_session_id: str, user_id: str, message_id
             "chars": len(content),
             "words": len(content.split()),
             "content_logged": policy.logs_team_chat_content,
+            # Shared files are described, never copied: the bytes stay in
+            # group_chat_attachments, outside the research record. Only present
+            # when files were attached, so text-only events are unchanged.
+            **({
+                "attachments": len(files),
+                "attachment_bytes": sum(f["size_bytes"] for f in files),
+                "attachment_types": sorted({f["mime_type"] for f in files}),
+            } if files else {}),
         },
         condition=condition,
     )
@@ -2187,11 +2511,22 @@ async def _load_team_chat(group_id: str) -> list[dict]:
             .where(GroupChatMessage.group_id == group_id)
             .order_by(GroupChatMessage.created_at)
         )
+        # Metadata only; the bytes are fetched on demand by a member.
+        files: dict[str, list[dict]] = {}
+        for a in (await db.execute(
+            select(GroupChatAttachment.id, GroupChatAttachment.message_id, GroupChatAttachment.filename,
+                   GroupChatAttachment.mime_type, GroupChatAttachment.size_bytes)
+            .where(GroupChatAttachment.group_id == group_id)
+            .order_by(GroupChatAttachment.created_at)
+        )).all():
+            files.setdefault(a.message_id, []).append(_team_chat_file_meta(a))
         return [
             {
+                "id": m.id,
                 "sender_user_id": m.sender_user_id,
                 "sender_name": name,
                 "content": m.content,
+                "attachments": files.get(m.id, []),
                 "created_at": m.created_at.isoformat() if m.created_at else None,
             }
             for m, name in rows.all()
@@ -2322,6 +2657,12 @@ async def group_websocket_endpoint(
     if not await _is_group_member(group_id, user_id):
         await websocket.close(code=4003, reason="Not a member of this group")
         return
+    # A team on the private-coach + shared-document arm works in /ws/coach.
+    # Without this, an old link or tab would run the shared-coach chat on the
+    # same team, with no document, under a condition it is not assigned.
+    if await _team_arm(group_id) == "collab_coach_artifact":
+        await websocket.close(code=4006, reason="This team works in the team workspace")
+        return
 
     ensured = await _ensure_group_session(group_id, session_num)
     if not ensured:
@@ -2374,12 +2715,7 @@ async def group_websocket_endpoint(
         if session_data:
             await websocket.send_text(json.dumps({
                 "type": "challenge_context",
-                "data": {
-                    "title": session_data.get("title"),
-                    "goal": session_data.get("goal"),
-                    "brief": session_data.get("brief"),
-                    "seed_question": session_data.get("seed_question"),
-                },
+                "data": _team_challenge_context(session_data),
             }))
         if room.history:
             client_history = [
@@ -2433,20 +2769,7 @@ async def group_websocket_endpoint(
             # Team backchannel: student-to-student only. Free-form (no turn lock),
             # never sent to Gemini, never scored. Persisted separately for replay.
             if mtype == "team_chat":
-                chat_content = (data.get("content") or "").strip()
-                if not chat_content:
-                    continue
-                _, created_at = await _save_team_chat(group_id, user_id, chat_content)
-                await room.broadcast(
-                    {
-                        "type": "team_chat",
-                        "sender_user_id": user_id,
-                        "sender_name": my_name,
-                        "content": chat_content,
-                        "created_at": created_at,
-                    },
-                    exclude=websocket,
-                )
+                await _handle_team_chat(websocket, room, data, group_id, user_id, my_name)
                 continue
 
             if mtype != "message":
@@ -2669,6 +2992,27 @@ async def _load_private_history(conversation_id: str) -> list[dict]:
         return [{"role": m.role, "content": m.content} for m in msgs]
 
 
+# Most of the shared document a coach turn carries. Sections are capped at
+# artifacts.MAX_SECTION_CHARS each, but a twelve-section document could still
+# put ~240k characters into every turn. Under the budget nothing is cut.
+_COACH_ARTIFACT_BUDGET = 12_000
+_SHORTENED_NOTE = "\n[…shortened for length]"
+
+
+def _fit_sections(lengths: list[int], budget: int) -> list[int]:
+    """How many characters of each section fit, sharing the budget fairly: short
+    sections keep all their text and the long ones split what is left equally."""
+    allowed = [0] * len(lengths)
+    remaining = budget
+    todo = sorted(range(len(lengths)), key=lambda i: lengths[i])
+    while todo:
+        share = remaining // len(todo)
+        i = todo.pop(0)
+        allowed[i] = min(lengths[i], share)
+        remaining -= allowed[i]
+    return allowed
+
+
 def _artifact_prompt_block(snap: dict | None) -> tuple[str, list[str]]:
     """Render the shared artifact for injection into a coach prompt.
 
@@ -2687,10 +3031,13 @@ def _artifact_prompt_block(snap: dict | None) -> tuple[str, list[str]]:
     written = [s for s in snap["sections"] if (s.get("content") or "").strip()]
     if not written:
         return "", []
+    texts = [(s.get("content") or "").strip() for s in written]
+    fits = _fit_sections([len(t) for t in texts], _COACH_ARTIFACT_BUDGET)
     parts = ["--- SHARED TEAM ARTIFACT (your student's team is writing this together) ---"]
-    for s in written:
+    for s, text, fit in zip(written, texts, fits):
         label = s.get("title") or s["key"]
-        parts.append(f"\n## {label}\n{(s.get('content') or '').strip()}")
+        body = text if fit >= len(text) else text[:fit].rstrip() + _SHORTENED_NOTE
+        parts.append(f"\n## {label}\n{body}")
     parts.append(
         "\n--- END ARTIFACT ---\n"
         "This is the team's shared work, which may include teammates' contributions. "
@@ -2846,16 +3193,14 @@ async def coach_websocket_endpoint(
             "deadline": deadline.isoformat() + "Z" if deadline else None,
             "remaining_seconds": (max(0, int((deadline - datetime.utcnow()).total_seconds()))
                                   if deadline else None),
+            "review": await _review_state_for(group_session_id),
+            # The workspace says "private to you" only when this is false.
+            "coach_visible_to_instructor": await _coach_visible_for(group_session_id),
         }))
         if session_data:
             await websocket.send_text(json.dumps({
                 "type": "challenge_context",
-                "data": {
-                    "title": session_data.get("title"),
-                    "goal": session_data.get("goal"),
-                    "brief": session_data.get("brief"),
-                    "seed_question": session_data.get("seed_question"),
-                },
+                "data": _team_challenge_context(session_data),
             }))
         if state["history"]:
             await websocket.send_text(json.dumps({
@@ -2869,6 +3214,12 @@ async def coach_websocket_endpoint(
         # the panel is actually opened.
         snap = await artifacts.snapshot(group_session_id)
         await websocket.send_text(json.dumps({"type": "artifact", "data": snap}))
+        # What each section should contain and roughly how long it should be,
+        # as the instructor wrote it. Display only; keyed like the sections.
+        guides = {d["key"]: {"prompt": d.get("prompt") or None, "target_words": d.get("target_words")}
+                  for d in (section_defs or []) if isinstance(d, dict) and d.get("key")}
+        if guides:
+            await websocket.send_text(json.dumps({"type": "section_guides", "data": guides}))
 
         team_chat = await _load_team_chat(group_id)
         if team_chat:
@@ -3006,6 +3357,7 @@ async def coach_websocket_endpoint(
                     res = await artifacts.log_section_expand(
                         group_session_id, user_id, key,
                         idempotency_key=data.get("event_id"), client_ts=_client_ts(data),
+                        via=data.get("via"),
                     )
                     await _ack_read(data, res)
                 continue
@@ -3122,6 +3474,8 @@ async def coach_websocket_endpoint(
                     },
                     exclude=websocket,
                 )
+                if result.get("ready_marks_cleared"):
+                    await _announce_review_reset(group_session_id, my_name, key)
                 continue
 
             if mtype == "typing_indicator":
@@ -3134,25 +3488,14 @@ async def coach_websocket_endpoint(
                 continue
 
             if mtype == "team_chat":
-                chat_content = (data.get("content") or "").strip()
-                if not chat_content:
-                    continue
-                chat_id, created_at = await _save_team_chat(group_id, user_id, chat_content)
-                # Still delivered after the end, but outside the measurement
-                # window, so not logged (same rule as reads).
-                if not await _is_ended():
-                    await _log_team_chat(policy, group_session_id, user_id, chat_id, chat_content,
-                                         _classroom_id, challenge_id, condition)
-                await room.broadcast(
-                    {
-                        "type": "team_chat",
-                        "sender_user_id": user_id,
-                        "sender_name": my_name,
-                        "content": chat_content,
-                        "created_at": created_at,
-                    },
-                    exclude=websocket,
-                )
+                async def _log_chat(chat_id, chat_content, files):
+                    # Still delivered after the end, but outside the measurement
+                    # window, so not logged (same rule as reads).
+                    if not await _is_ended():
+                        await _log_team_chat(policy, group_session_id, user_id, chat_id, chat_content,
+                                             _classroom_id, challenge_id, condition, files)
+                await _handle_team_chat(websocket, room, data, group_id, user_id, my_name,
+                                        before_notify=_log_chat)
                 continue
 
             if mtype != "message":
@@ -3455,6 +3798,9 @@ async def end_conversation(
     if ucs:
         from challenges import finish_check, raise_if_blocked
         check = await finish_check(db, user_id, ucs.challenge_id, ucs)
+        if not check.past_deadline and await study_mode.in_end_grace(user_id, ucs):
+            check.past_deadline = True
+        await study_mode.require_a_turn(db, user_id, ucs, check.past_deadline)
         raise_if_blocked(check)
         past_deadline = check.past_deadline
         missed_revision_turn = check.revision_owed_turn
@@ -3497,6 +3843,10 @@ async def end_conversation(
     if schedule_analysis:
         _spawn_analysis(conversation_id, user_id)
 
+    if ucs:
+        await study_mode.advance_if_block_done(user_id, ucs.challenge_id)
+    if await study_mode.feedback_hidden_for(user_id, ucs.id if ucs else None):
+        avg_pei = None
     return {
         "session_avg_pei": round(float(avg_pei), 1) if avg_pei is not None else None,
         "turns": int(turn_count or 0),
@@ -3648,75 +3998,6 @@ async def get_turn_taking(
     }
 
 
-async def _coach_session_summary(db, gs, private_conversations: list) -> tuple[dict, float | None]:
-    """The end-of-session figures for the private-coach arm, and the unrounded
-    team mean. Read-only, so the ender, every teammate's session_ended frame
-    and a tab reopening a finished session all see the same numbers.
-
-    The team score is an EQUAL-WEIGHT mean: the average of each student's own
-    average PEI, so every student counts once no matter how many turns they
-    took. The earlier placeholder pooled every turn (sum of all turns / turn
-    count), which let the most active student dominate — a student with 20 turns
-    outweighed a teammate with 3. It is returned with the range (min/max of the
-    per-student averages) so a single number can never hide a split team, and
-    each student's own average is still exposed in `per_student`. See
-    docs/metrics-codebook.md ("Team PEI") for the definition.
-    """
-    per_student: dict[str, dict] = {}
-    student_means: list[float] = []  # one value per student, unrounded — equal weight
-    total_turns = 0
-    user_ids = [c.user_id for c in private_conversations]
-    names = {}
-    if user_ids:
-        names = {u.id: u.name for u in (await db.execute(
-            select(User).where(User.id.in_(user_ids))
-        )).scalars().all()}
-
-    for conv in private_conversations:
-        peis = (await db.execute(
-            select(EvalResult.pei).where(
-                EvalResult.conversation_id == conv.id, EvalResult.pei.is_not(None)
-            )
-        )).scalars().all()
-        if peis:
-            student_means.append(sum(float(p) for p in peis) / len(peis))
-        total_turns += len(peis)
-        per_student[conv.user_id] = {
-            "avg_pei": round(sum(peis) / len(peis), 1) if peis else None,
-            "turns": len(peis),
-            # Teammates may be offline when the frame arrives, so the client
-            # cannot always name them from presence.
-            "name": names.get(conv.user_id),
-        }
-
-    # Equal-weight mean of the per-student averages (not of raw turns), plus the
-    # spread. A student with no scored turn has no average and is simply not
-    # counted — they do not drag the team mean toward zero.
-    team_mean = round(sum(student_means) / len(student_means), 2) if student_means else None
-    pei_range = (
-        {"min": round(min(student_means), 1), "max": round(max(student_means), 1)}
-        if student_means else None
-    )
-    return {
-        "arm": "collab_coach_artifact",
-        "session_avg_pei": round(team_mean, 1) if team_mean is not None else None,
-        "pei_range": pei_range,
-        "turns": total_turns,
-        "per_student": per_student,
-        "analysis_status": None,
-        "end_reason": gs.end_reason,
-    }, team_mean
-
-
-async def _private_coach_conversations(db, group_session_id: str) -> list:
-    return (await db.execute(
-        select(Conversation).where(
-            Conversation.group_session_id == group_session_id,
-            Conversation.kind == "coach_private",
-        )
-    )).scalars().all()
-
-
 async def _end_coach_session(db, gs, private_conversations: list, *,
                              end_reason: str = "manual",
                              ended_by: tuple[str, str] | None = None) -> dict:
@@ -3761,6 +4042,7 @@ async def _end_coach_session(db, gs, private_conversations: list, *,
     summary["end_reason"] = gs.end_reason
 
     if won:
+        await _hand_in(db, gs)
         # notify, not peek+broadcast: under Redis the team's sockets may be on
         # other workers, and a worker that holds no room for this session would
         # otherwise tell nobody. Every teammate's tab must lock, wherever it is,
@@ -3773,6 +4055,19 @@ async def _end_coach_session(db, gs, private_conversations: list, *,
         })
 
     return summary
+
+
+async def _hand_in(db, gs) -> None:
+    """Submit the team's document to the instructor as the session ends. A
+    failure here must not undo or block the end itself: the instructor's
+    submissions view records any ended session that is missing one."""
+    try:
+        await record_submission(db, gs)
+    except Exception as e:
+        log.error(f"could not record the submission for {gs.id[:8]}: {e}", exc_info=True)
+        await db.rollback()
+        # The rollback expired gs, and the end path reads it straight after.
+        await db.refresh(gs)
 
 
 def _group_deadline(gs) -> datetime | None:
@@ -3860,6 +4155,11 @@ async def end_group_session(
         deadline = _group_deadline(gs)
         if deadline is not None and datetime.utcnow() >= deadline:
             return await _end_coach_session(db, gs, private, end_reason="timer_expired")
+        if await _requires_all_ready(db, gs):
+            raise HTTPException(
+                status_code=409,
+                detail="Your instructor requires every teammate to mark the document ready before it is submitted.",
+            )
         me = await db.get(User, user_id)
         return await _end_coach_session(db, gs, private, end_reason="manual",
                                         ended_by=(user_id, me.name if me else None))
@@ -3891,6 +4191,7 @@ async def end_group_session(
         schedule_analysis = True
 
     await db.commit()
+    await _hand_in(db, gs)
 
     if schedule_analysis:
         _spawn_group_analysis(gs.id)
@@ -3906,6 +4207,492 @@ async def end_group_session(
     }
 
 
+# ---- Final review -----------------------------------------------------------
+# Finishing a team session is a step, not a button. A member asks to finish; the
+# team sees the whole document as it will be submitted, with a checklist, and
+# each participant marks it ready. The session ends when all of them are ready,
+# when a member submits without waiting (the existing End), or at the deadline.
+
+
+async def _review_state(db, gs) -> dict:
+    """Who has to be ready and who is. Required = the members who opened this
+    session (have a coach conversation in it); a member who never joined cannot
+    hold the team up. Falls back to every member if somehow nobody has."""
+    members = (await db.execute(
+        select(User.id, User.name).join(GroupMember, GroupMember.user_id == User.id)
+        .where(GroupMember.group_id == gs.group_id).order_by(GroupMember.joined_at)
+    )).all()
+    joined = {c.user_id for c in await _private_coach_conversations(db, gs.id)}
+    required = [(uid, name) for uid, name in members if uid in joined] or list(members)
+    marks = set((await db.execute(
+        select(ReviewReadyMark.user_id).where(ReviewReadyMark.group_session_id == gs.id)
+    )).scalars().all())
+    required_ids = {uid for uid, _ in required}
+    return {
+        # False when the instructor requires every ready mark: the client then
+        # hides "Submit now without waiting", which /end would refuse anyway.
+        "submit_without_waiting": not await _requires_all_ready(db, gs),
+        "started_at": gs.review_started_at.isoformat() + "Z" if gs.review_started_at else None,
+        "required": [{"user_id": uid, "name": name} for uid, name in required],
+        "ready_user_ids": [uid for uid, _ in required if uid in marks],
+        "all_ready": bool(required_ids) and required_ids <= marks,
+    }
+
+
+async def _review_state_for(group_session_id: str) -> dict | None:
+    try:
+        async with AsyncSessionLocal() as db:
+            gs = await db.get(GroupSession, group_session_id)
+            return await _review_state(db, gs) if gs else None
+    except Exception as e:
+        log.error(f"[REVIEW] could not read review state for {group_session_id[:8]}: {e}")
+        return None
+
+
+async def _notify_review(group_session_id: str, state: dict, **extra) -> None:
+    try:
+        await rooms.notify(group_session_id, {"type": "review_state", **state, **extra})
+    except Exception as e:
+        log.error(f"[REVIEW] could not announce review state for {group_session_id[:8]}: {e}")
+
+
+async def _begin_review(db, gs) -> bool:
+    """Start the review once; True for the call that started it."""
+    res = await db.execute(
+        update(GroupSession)
+        .where(GroupSession.id == gs.id, GroupSession.review_started_at.is_(None),
+               GroupSession.status != "completed")
+        .values(review_started_at=datetime.utcnow())
+        .execution_options(synchronize_session=False)
+    )
+    await db.commit()
+    await db.refresh(gs)
+    return res.rowcount == 1
+
+
+async def _announce_review_reset(group_session_id: str, by_name: str, section_key: str) -> None:
+    """A write during review withdrew every ready mark (artifacts.write_section
+    does that in the write's own transaction); tell the team who changed what.
+    Never raises: the write it follows is already committed."""
+    state = await _review_state_for(group_session_id)
+    if state is not None:
+        await _notify_review(group_session_id, state, reset_by_name=by_name, reset_section=section_key)
+
+
+async def _review_gs_or_409(db, group_id: str, session_num: int, user_id: str):
+    gs = await _group_session_or_403(db, group_id, session_num, user_id)
+    if gs.status == "completed":
+        raise HTTPException(status_code=409, detail="This session has already ended")
+    if not await _private_coach_conversations(db, gs.id):
+        raise HTTPException(status_code=409, detail="This session has no final review")
+    return gs
+
+
+@app.post("/groups/{group_id}/sessions/{session_num}/review")
+async def start_group_review(
+    group_id: str,
+    session_num: int,
+    user_id: str = Depends(get_current_user),
+    db=Depends(get_db),
+):
+    """A member asks to finish. Idempotent: the team is told once, by name."""
+    gs = await _review_gs_or_409(db, group_id, session_num, user_id)
+    started = await _begin_review(db, gs)
+    state = await _review_state(db, gs)
+    if started:
+        me = await db.get(User, user_id)
+        await _notify_review(gs.id, state, started_by_name=me.name if me else None)
+    return state
+
+
+class ReadyBody(BaseModel):
+    ready: bool
+
+
+@app.post("/groups/{group_id}/sessions/{session_num}/ready")
+async def set_review_ready(
+    group_id: str,
+    session_num: int,
+    body: ReadyBody,
+    user_id: str = Depends(get_current_user),
+    db=Depends(get_db),
+):
+    """Mark (or unmark) yourself ready to submit. The last participant to mark
+    ready ends the session and submits the document."""
+    gs = await _review_gs_or_409(db, group_id, session_num, user_id)
+    deadline = _group_deadline(gs)
+    if deadline is not None and datetime.utcnow() >= deadline:
+        private = await _private_coach_conversations(db, gs.id)
+        return {"ended": True, "summary": await _end_coach_session(db, gs, private, end_reason="timer_expired")}
+
+    started = await _begin_review(db, gs)
+    if body.ready:
+        db.add(ReviewReadyMark(group_session_id=gs.id, user_id=user_id))
+        try:
+            await db.commit()
+        except IntegrityError:
+            await db.rollback()  # already marked
+            await db.refresh(gs)
+    else:
+        await db.execute(delete(ReviewReadyMark).where(
+            ReviewReadyMark.group_session_id == gs.id, ReviewReadyMark.user_id == user_id))
+        await db.commit()
+
+    state = await _review_state(db, gs)
+    if state["all_ready"]:
+        # Re-check under the session row lock that a document write also takes
+        # (artifacts._write_once), so a write still in flight either lands
+        # first and withdraws the marks, or waits for the end and is refused.
+        await db.execute(select(GroupSession.id).where(GroupSession.id == gs.id).with_for_update(key_share=True))
+        state = await _review_state(db, gs)
+    if state["all_ready"]:
+        private = await _private_coach_conversations(db, gs.id)
+        summary = await _end_coach_session(db, gs, private, end_reason="team_ready")
+        return {**state, "ended": True, "summary": summary}
+    me = await db.get(User, user_id)
+    await _notify_review(gs.id, state, **({"started_by_name": me.name if me else None} if started else {}))
+    return state
+
+
+async def _assignment_flag(db, gs, column) -> bool:
+    """One boolean setting of the assignment this team session belongs to."""
+    team = await db.get(GroupChallenge, gs.group_id)
+    if team is None or not team.classroom_id:
+        return False
+    flag = (await db.execute(
+        select(column).where(
+            ClassroomChallenge.classroom_id == team.classroom_id,
+            ClassroomChallenge.challenge_id == gs.challenge_id,
+        )
+    )).scalar_one_or_none()
+    return bool(flag)
+
+
+async def _requires_all_ready(db, gs) -> bool:
+    """The assignment's "everyone must mark ready" setting for this session."""
+    return await _assignment_flag(db, gs, ClassroomChallenge.require_all_ready)
+
+
+async def _instructor_reads_coach(db, gs) -> bool:
+    """Whether the instructor may read this session's private coach chats."""
+    return await _assignment_flag(db, gs, ClassroomChallenge.instructor_reads_coach)
+
+
+async def _coach_visible_for(group_session_id: str) -> bool:
+    try:
+        async with AsyncSessionLocal() as db:
+            gs = await db.get(GroupSession, group_session_id)
+            return bool(gs) and await _instructor_reads_coach(db, gs)
+    except Exception:
+        log.exception("could not read the coach visibility setting")
+        return False
+
+
+# ---- Instructor control of a team session -------------------------------------
+# Routes under the section, like the team manager's: the instructor can read a
+# running team's document, end a session nobody is going to finish, and reopen
+# one that was handed in by mistake. Ending and reopening are written to the
+# study event log as system events, so the record shows the intervention.
+
+
+async def _instructor_team_session(db, classroom_id: str, challenge_id: str, team_id: str,
+                                   session_num: int, user_id: str):
+    await _assert_user_manages_classroom(db, user_id, classroom_id)
+    team = await db.get(GroupChallenge, team_id)
+    if team is None or team.classroom_id != classroom_id or team.challenge_id != challenge_id:
+        raise HTTPException(status_code=404, detail="Team not found in this section/challenge")
+    gs = (await db.execute(
+        select(GroupSession).where(GroupSession.group_id == team_id,
+                                   GroupSession.session_number == session_num)
+    )).scalar_one_or_none()
+    if gs is None:
+        raise HTTPException(status_code=404, detail="This team has not started that session")
+    return team, gs
+
+
+@app.get("/classrooms/{classroom_id}/challenges/{challenge_id}/teams/{team_id}/sessions/{session_num}/document")
+async def instructor_live_document(
+    classroom_id: str, challenge_id: str, team_id: str, session_num: int,
+    user_id: str = Depends(get_current_user),
+    db=Depends(get_db),
+):
+    """The team's document as it stands now, with the same document checks a
+    submission gets. Read-only. Not logged as a read: the event log records what
+    the team's members looked at, and the instructor is not one of them."""
+    team, gs = await _instructor_team_session(db, classroom_id, challenge_id, team_id, session_num, user_id)
+    snap = await artifacts.snapshot(gs.id) or {"sections": []}
+    sections = [{"key": s["key"], "title": s["title"], "content": s["content"]}
+                for s in snap.get("sections", [])]
+    private = await _private_coach_conversations(db, gs.id)
+    per_student = (await _coach_session_summary(db, gs, private))[0]["per_student"] if private else {}
+    members = await _members_payload(db, team.id)
+    writers = await _section_writers(db, gs.id)
+    ids = {m["user_id"] for m in members} | {uid for ws in writers.values() for uid in ws}
+    names = {u.id: u.name for u in (await db.execute(select(User).where(User.id.in_(ids)))).scalars().all()} if ids else {}
+    live = SimpleNamespace(challenge_id=gs.challenge_id, session_number=gs.session_number,
+                           group_session_id=gs.id, sections=sections, submitted_at=None)
+    try:
+        checks = await document_checks(db, live, members=members, per_student=per_student, names=names)
+    except Exception:
+        log.exception("document checks failed for live session %s", gs.id)
+        checks = None
+    deadline = _group_deadline(gs)
+    return {
+        "group_session_id": gs.id,
+        "status": gs.status,
+        "end_reason": gs.end_reason,
+        "started_at": gs.started_at.isoformat() + "Z" if gs.started_at else None,
+        "deadline": deadline.isoformat() + "Z" if deadline else None,
+        "review": await _review_state(db, gs) if private else None,
+        "members": [m["name"] for m in members],
+        "sections": [{**s, "writers": [names.get(uid, "Former member") for uid in writers.get(s["key"], [])]}
+                     for s in sections],
+        "document_checks": checks,
+    }
+
+
+@app.get("/classrooms/{classroom_id}/challenges/{challenge_id}/teams/{team_id}/sessions/{session_num}/coach")
+async def instructor_coach_transcripts(
+    classroom_id: str, challenge_id: str, team_id: str, session_num: int,
+    user_id: str = Depends(get_current_user),
+    db=Depends(get_db),
+):
+    """Read-only: each member's private coach chat for one team session, with
+    the prompting score of every scored turn. Only when the assignment's
+    "instructors can read coach chats" setting is on, which students are shown
+    in their workspace. Every read is logged."""
+    team, gs = await _instructor_team_session(db, classroom_id, challenge_id, team_id, session_num, user_id)
+    if not await _instructor_reads_coach(db, gs):
+        raise HTTPException(
+            status_code=403,
+            detail="Coach chats are private for this assignment. Turn on \"Instructors can read "
+                   "coach chats\" in the study settings before teams start.",
+        )
+    private = await _private_coach_conversations(db, gs.id)
+    names = {u.id: u.name for u in (await db.execute(
+        select(User).where(User.id.in_([c.user_id for c in private]))
+    )).scalars().all()} if private else {}
+    students = []
+    for conv in private:
+        msgs = (await db.execute(
+            select(Message).where(Message.conversation_id == conv.id)
+            .order_by(Message.created_at, Message.id)
+        )).scalars().all()
+        evals = {e.turn_number: e for e in (await db.execute(
+            select(EvalResult).where(EvalResult.conversation_id == conv.id)
+        )).scalars().all()}
+        turn, out = 0, []
+        for m in msgs:
+            item = {"role": "student" if m.role == "user" else "coach", "content": m.content,
+                    "at": m.created_at.isoformat() + "Z" if m.created_at else None}
+            if m.role == "user":
+                turn += 1
+                ev = evals.get(turn)
+                item["turn"] = turn
+                item["pei"] = round(ev.pei, 1) if ev is not None and ev.pei is not None else None
+            out.append(item)
+        peis = [i["pei"] for i in out if i.get("pei") is not None]
+        students.append({
+            "name": names.get(conv.user_id, "Former member"),
+            "turns": turn,
+            "avg_pei": round(sum(peis) / len(peis), 1) if peis else None,
+            "messages": out,
+        })
+    students.sort(key=lambda s: s["name"].lower())
+    # The audit trail of who read which chats. Names no student and carries no
+    # chat text; consent_research=True for the same reason as an instructor's end.
+    await log_event(action="transcripts_viewed_by_instructor", target="coach", actor_kind="system",
+                    group_session_id=gs.id, actor_user_id=user_id,
+                    classroom_id=classroom_id, challenge_id=challenge_id,
+                    payload={"students": len(students)}, consent_research=True)
+    return {"group_session_id": gs.id, "status": gs.status, "students": students}
+
+
+@app.post("/classrooms/{classroom_id}/challenges/{challenge_id}/teams/{team_id}/sessions/{session_num}/end")
+async def instructor_end_session(
+    classroom_id: str, challenge_id: str, team_id: str, session_num: int,
+    user_id: str = Depends(get_current_user),
+    db=Depends(get_db),
+):
+    """End a running team session and hand its document in, as if the team had.
+    For a team that has stopped working, or an untimed session nobody ends."""
+    team, gs = await _instructor_team_session(db, classroom_id, challenge_id, team_id, session_num, user_id)
+    if gs.status == "completed":
+        raise HTTPException(status_code=409, detail="This session has already ended")
+    private = await _private_coach_conversations(db, gs.id)
+    if not private:
+        raise HTTPException(status_code=409, detail="Nobody on this team has opened the session yet")
+    me = await db.get(User, user_id)
+    summary = await _end_coach_session(db, gs, private, end_reason="instructor",
+                                       ended_by=(user_id, me.name if me else "Your instructor"))
+    if gs.end_reason == "instructor":
+        # consent_research=True: consent is otherwise taken from the actor, the
+        # instructor, which would keep the intervention out of every consented
+        # export. The event names no student and carries no student content.
+        await log_event(action="session_ended_by_instructor", target="artifact", actor_kind="system",
+                        group_session_id=gs.id, actor_user_id=user_id,
+                        classroom_id=classroom_id, challenge_id=challenge_id,
+                        consent_research=True)
+    return summary
+
+
+class ReopenBody(BaseModel):
+    # Minutes the team gets from now, for a timed session. Required when its
+    # deadline has passed, or the session would end again on the next connect.
+    extra_minutes: int | None = Field(None, ge=1, le=600)
+    # Reopening deletes the submission; a graded one only with this set.
+    discard_grade: bool = False
+
+
+@app.post("/classrooms/{classroom_id}/challenges/{challenge_id}/teams/{team_id}/sessions/{session_num}/reopen")
+async def instructor_reopen_session(
+    classroom_id: str, challenge_id: str, team_id: str, session_num: int,
+    body: ReopenBody,
+    user_id: str = Depends(get_current_user),
+    db=Depends(get_db),
+):
+    """Undo a hand-in: the session runs again with the document as it was, the
+    submission is withdrawn (it is recorded afresh at the next end), and every
+    ready mark is cleared. The document's revision history and the event log
+    are untouched; the reopen itself is logged with what it undid."""
+    team, gs = await _instructor_team_session(db, classroom_id, challenge_id, team_id, session_num, user_id)
+    if gs.status != "completed":
+        raise HTTPException(status_code=409, detail="This session is still running")
+    if not await _private_coach_conversations(db, gs.id):
+        raise HTTPException(status_code=409, detail="Only private-coach team sessions can be reopened")
+    sub = (await db.execute(
+        select(TeamSubmission).where(TeamSubmission.group_session_id == gs.id)
+    )).scalar_one_or_none()
+    if sub is not None and sub.graded_at is not None and not body.discard_grade:
+        raise HTTPException(status_code=409,
+                            detail="This submission has been graded. Reopening it discards the grade and feedback.")
+
+    now = datetime.utcnow()
+    new_limit = gs.time_limit_minutes
+    if gs.time_limit_minutes and gs.started_at:
+        deadline = _group_deadline(gs)
+        if body.extra_minutes is None and deadline <= now:
+            raise HTTPException(status_code=422,
+                                detail="The time limit has passed. Give the team extra minutes to reopen it.")
+        if body.extra_minutes is not None:
+            elapsed = (now - gs.started_at).total_seconds() / 60
+            new_limit = max(gs.time_limit_minutes, int(elapsed + body.extra_minutes + 0.999))
+
+    graded = bool(sub is not None and sub.graded_at is not None)
+    previous = {"end_reason": gs.end_reason,
+                "completed_at": gs.completed_at.isoformat() if gs.completed_at else None,
+                "had_submission": sub is not None,
+                "discarded_grade": graded,
+                "time_limit_minutes": gs.time_limit_minutes, "new_time_limit_minutes": new_limit}
+    if graded:
+        # The grade itself, so a mistaken reopen loses nothing: the instructor
+        # sees it again when regrading (submissions.previous_grades). Grades
+        # are not study data, so the research export leaves all three out
+        # (research_export._PAYLOAD_DROPPED_KEYS).
+        previous.update(discarded_score=sub.instructor_score,
+                        discarded_feedback=sub.instructor_feedback,
+                        discarded_graded_at=sub.graded_at.isoformat())
+    if sub is not None:
+        await db.delete(sub)
+    await db.execute(delete(ReviewReadyMark).where(ReviewReadyMark.group_session_id == gs.id))
+    await db.execute(
+        update(Conversation).where(Conversation.group_session_id == gs.id,
+                                   Conversation.kind == "coach_private")
+        .values(ended_at=None).execution_options(synchronize_session=False)
+    )
+    gs.status = "in_progress"
+    gs.completed_at = None
+    gs.end_reason = None
+    gs.review_started_at = None
+    gs.time_limit_minutes = new_limit
+    await db.commit()
+    # Exportable for the same reason as session_ended_by_instructor; the grade
+    # it keeps is dropped from the export (research_export._PAYLOAD_DROPPED_KEYS).
+    await log_event(action="session_reopened", target="artifact", actor_kind="system",
+                    group_session_id=gs.id, actor_user_id=user_id,
+                    classroom_id=classroom_id, challenge_id=challenge_id, payload=previous,
+                    consent_research=True)
+    deadline = _group_deadline(gs)
+    return {"status": gs.status, "deadline": deadline.isoformat() + "Z" if deadline else None,
+            "discarded_grade": previous["discarded_grade"]}
+
+
+async def _team_chat_attachment_or_403(db, group_id: str, attachment_id: str, user_id: str):
+    member = (await db.execute(
+        select(GroupMember.id).where(GroupMember.group_id == group_id, GroupMember.user_id == user_id)
+    )).scalar_one_or_none()
+    if member is None:
+        raise HTTPException(status_code=403, detail="You are not a member of this group")
+    att = await db.get(GroupChatAttachment, attachment_id)
+    if att is None or att.group_id != group_id:
+        raise HTTPException(status_code=404, detail="File not found")
+    return att
+
+
+class DocxTextBody(BaseModel):
+    data: str  # base64 .docx bytes
+
+
+@app.post("/files/docx-text")
+async def docx_text(body: DocxTextBody, user_id: str = Depends(get_current_user)):
+    """The visible text of a .docx the caller already holds, for previewing a
+    file attached to a coach message (the page has its bytes from the chat).
+    Stateless: nothing is stored, and the caller only learns what is in the
+    file they sent. Capped at the per-file attachment limit."""
+    if (len(body.data) * 3) // 4 > _MAX_ATTACH_BYTES:
+        raise HTTPException(status_code=413, detail="File too large to preview")
+    try:
+        raw = base64.b64decode(body.data, validate=True)
+        text = await asyncio.to_thread(_extract_docx_text, raw)
+    except Exception:
+        raise HTTPException(status_code=422, detail="This document could not be read. Download it instead.")
+    return {"text": text}
+
+
+@app.get("/groups/{group_id}/team-chat/attachments/{attachment_id}/text")
+async def preview_team_chat_docx(
+    group_id: str,
+    attachment_id: str,
+    user_id: str = Depends(get_current_user),
+    db=Depends(get_db),
+):
+    """The visible text of a shared .docx, for the in-app preview. Browsers can
+    show images, PDFs and plain text themselves; a Word file they can only
+    download, so its text is extracted here (the same extraction the coach uses)."""
+    att = await _team_chat_attachment_or_403(db, group_id, attachment_id, user_id)
+    if att.mime_type != _DOCX_MIME:
+        raise HTTPException(status_code=400, detail="Only Word documents need a text preview")
+    try:
+        text = await asyncio.to_thread(_extract_docx_text, att.data)
+    except Exception as e:
+        log.warning(f"could not extract docx text for preview {attachment_id}: {e}")
+        raise HTTPException(status_code=422, detail="This document could not be read. Download it instead.")
+    return {"filename": att.filename, "text": text}
+
+
+@app.get("/groups/{group_id}/team-chat/attachments/{attachment_id}")
+async def download_team_chat_attachment(
+    group_id: str,
+    attachment_id: str,
+    user_id: str = Depends(get_current_user),
+    db=Depends(get_db),
+):
+    """A file shared in team chat, for members of that team only. Always sent
+    as a download, never rendered inline, so a shared file cannot run as a page
+    in the app's origin. The in-app preview fetches these bytes too and shows
+    them itself (image, PDF viewer or plain text)."""
+    att = await _team_chat_attachment_or_403(db, group_id, attachment_id, user_id)
+    mime = att.mime_type if att.mime_type in _TEAM_CHAT_MIME_BY_EXT.values() else "application/octet-stream"
+    return Response(
+        content=att.data,
+        media_type=mime,
+        headers={
+            "Content-Disposition": f"attachment; filename*=UTF-8''{quote(att.filename)}",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
+
 @app.get("/groups/{group_id}/sessions/{session_num}/analysis")
 async def get_group_session_analysis(
     group_id: str,
@@ -3919,69 +4706,8 @@ async def get_group_session_analysis(
 
 
 # --- Chat export → PDF ------------------------------------------------------
-# Rendered with fpdf2 (pure-Python, no system deps — safe on Railway). Core
-# fonts are latin-1 only, so text is normalized first; message bodies get a
-# light markdown cleanup and fenced code blocks render in a monospace box.
-
-def _pdf_safe(s: str) -> str:
-    """Make text safe for fpdf2 core (latin-1) fonts."""
-    if not s:
-        return ""
-    repl = {
-        "‘": "'", "’": "'", "“": '"', "”": '"',
-        "–": "-", "—": "-", "…": "...", "•": "-",
-        " ": " ", "→": "->", "←": "<-", "✓": "[x]",
-    }
-    for k, v in repl.items():
-        s = s.replace(k, v)
-    return s.encode("latin-1", "replace").decode("latin-1")
-
-
-def _pei_rgb(pei):
-    if pei is None:
-        return (107, 101, 96)
-    if pei <= 40:
-        return (200, 16, 46)
-    if pei <= 65:
-        return (249, 115, 22)
-    if pei <= 80:
-        return (13, 148, 136)
-    return (22, 163, 74)
-
-
-def _md_inline_clean(s: str) -> str:
-    """Strip inline markdown markers so prose reads cleanly without artifacts."""
-    s = re.sub(r"`([^`]*)`", r"\1", s)          # inline code
-    s = re.sub(r"\*\*([^*]+)\*\*", r"\1", s)    # bold
-    s = re.sub(r"(?<!\*)\*([^*\n]+)\*(?!\*)", r"\1", s)  # italic
-    s = re.sub(r"__([^_]+)__", r"\1", s)        # underline/bold
-    s = re.sub(r"^\s{0,3}#{1,6}\s*", "", s, flags=re.M)  # headings
-    return s
-
-
-def _render_message_body(pdf, text: str):
-    """Write a message body, rendering fenced code blocks in a monospace box."""
-    from fpdf.enums import XPos, YPos
-
-    text = text or ""
-    for part in re.split(r"(```.*?```)", text, flags=re.DOTALL):
-        if not part:
-            continue
-        if part.startswith("```"):
-            code = re.sub(r"^```[a-zA-Z0-9_+\-]*\n?", "", part)
-            code = re.sub(r"```$", "", code).rstrip()
-            pdf.set_font("Courier", "", 8.5)
-            pdf.set_text_color(40, 40, 40)
-            pdf.set_fill_color(244, 244, 246)
-            pdf.multi_cell(0, 4.3, _pdf_safe(code), fill=True, new_x=XPos.LMARGIN, new_y=YPos.NEXT)
-            pdf.ln(0.5)
-        else:
-            clean = _md_inline_clean(part).strip("\n")
-            if clean.strip():
-                pdf.set_font("Helvetica", "", 10)
-                pdf.set_text_color(30, 30, 30)
-                pdf.multi_cell(0, 5, _pdf_safe(clean), new_x=XPos.LMARGIN, new_y=YPos.NEXT)
-
+# Rendered with fpdf2; the text helpers live in pdf_render.py, shared with the
+# team submission PDF.
 
 def _render_export_pdf(title: str, started_at, turns: list, avg_pei) -> bytes:
     from fpdf import FPDF
@@ -4089,6 +4815,10 @@ async def export_conversation(
     conv = await db.get(Conversation, conversation_id)
     if not conv or conv.user_id != user_id:
         raise HTTPException(status_code=404, detail="Conversation not found")
+    # Study participants never take a copy of a task out of the survey, in
+    # either condition. Flag off: no lookup, everyone exports as before.
+    if await study_mode.active_participant(user_id) is not None:
+        raise HTTPException(status_code=403, detail="Export is not available in the study")
 
     # Title: challenge/session name if linked, else a generic workspace label.
     title = "Workspace chat"
@@ -4197,6 +4927,8 @@ async def get_session_analysis(
         _spawn_analysis(conversation_id, user_id)
         log.info(f"[SESSION-ANALYSIS] re-queued stale pending for {conversation_id[:8]}...")
 
+    if await study_mode.feedback_hidden_for(user_id, ucs.id):
+        return {"status": "hidden"}
     return ucs.session_analysis
 
 
@@ -4259,6 +4991,12 @@ async def stronger_prompt(
     the student's input. Powers the 'Show me a stronger prompt' button in the eval
     sidebar. Grounded in the turn's two weakest dimensions + coach suggestions.
     """
+    # Study participants never get a rewrite, feedback visible or not: a
+    # suggested prompt would confound the study's prompt-quality measures.
+    if await study_mode.active_participant(user_id) is not None:
+        raise HTTPException(status_code=403, detail="Not available in the study.")
+    if await study_mode.feedback_hidden_now(user_id):
+        raise HTTPException(status_code=403, detail="Not available in this session.")
     original = (body.prompt or "").strip()
     if not original:
         raise HTTPException(status_code=400, detail="No prompt to improve yet.")

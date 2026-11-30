@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Optional
@@ -20,6 +21,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+import study_mode
 from auth import resolve_token_user_id
 from database import (
     AsyncSessionLocal,
@@ -27,6 +29,7 @@ from database import (
     Classroom,
     ClassroomChallenge,
     ClassroomMembership,
+    Conversation,
     EvalResult,
     GroupChallenge,
     GroupMember,
@@ -741,18 +744,39 @@ async def _assert_user_manages_classroom(db: AsyncSession, user_id: str, classro
     return room
 
 
+DEFAULT_SESSION_GOAL = "Practice clear, iterative prompting with the AI coach."
+DEFAULT_SEED_QUESTION = "What would you like to work on in this session?"
+_DEFAULT_BRIEF_RE = re.compile(
+    r"^This is session \d+ of \d+\. State your goal, add context, and refine your "
+    r"prompts using the coach's feedback\.$"
+)
+
+
+def session_guidance(sd: dict) -> dict:
+    """The session's goal, brief and starter question, with each one left as
+    None while it is still the generic text every instructor-made challenge
+    starts with. That text says nothing about the task, so showing it as the
+    "Task" hides the instructor's real problem statement."""
+    goal, brief, seed = sd.get("goal"), sd.get("brief"), sd.get("seed_question")
+    return {
+        "goal": None if goal == DEFAULT_SESSION_GOAL else goal,
+        "brief": None if brief and _DEFAULT_BRIEF_RE.match(brief) else brief,
+        "seed_question": None if seed == DEFAULT_SEED_QUESTION else seed,
+    }
+
+
 def _default_sessions_data(total: int) -> list[dict]:
     sessions = []
     for i in range(1, total + 1):
         sessions.append(
             {
                 "title": f"Session {i}",
-                "goal": "Practice clear, iterative prompting with the AI coach.",
+                "goal": DEFAULT_SESSION_GOAL,
                 "brief": (
                     f"This is session {i} of {total}. State your goal, add context, and refine your "
                     "prompts using the coach's feedback."
                 ),
-                "seed_question": "What would you like to work on in this session?",
+                "seed_question": DEFAULT_SEED_QUESTION,
                 "system_prompt_extra": (
                     "You are an AI fluency coach. Ask clarifying questions, encourage iteration on "
                     "prompts, and connect answers to stronger human-led use of AI."
@@ -774,7 +798,11 @@ class SectionBody(BaseModel):
     key: str = Field(..., min_length=1, max_length=64,
                      pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
     title: str = Field(..., min_length=1, max_length=200)
+    # What the section should contain, shown to students as the section's brief.
     prompt: str = Field(default="", max_length=2000)
+    # Roughly how long a finished section should be. Guidance only: it drives
+    # the "too short" check on the team's final review, nothing is refused.
+    target_words: Optional[int] = Field(default=None, ge=10, le=5000)
 
 
 def _normalize_sections(sections: list[SectionBody] | None) -> list[dict]:
@@ -802,7 +830,10 @@ def _normalize_sections(sections: list[SectionBody] | None) -> list[dict]:
                        "within a challenge (every event is attributed by key)",
             )
         seen.add(key)
-        out.append({"key": key, "title": sec.title.strip(), "prompt": sec.prompt.strip()})
+        row = {"key": key, "title": sec.title.strip(), "prompt": sec.prompt.strip()}
+        if sec.target_words:
+            row["target_words"] = sec.target_words
+        out.append(row)
     return out
 
 
@@ -1038,7 +1069,7 @@ async def _challenge_access_sets(
     is_admin = bool(u and u.is_platform_admin)
     if is_admin:
         r = await db.execute(select(Challenge.id))
-        return {row[0] for row in r.all()}, set(), True
+        return {row[0] for row in r.all() if not study_mode.is_study_challenge(row[0])}, set(), True
 
     stu = await _student_classroom_ids(db, user_id)
     te = await _test_enrollment_classroom_ids(db, user_id)
@@ -1051,7 +1082,7 @@ async def _challenge_access_sets(
             ClassroomChallenge.classroom_id.in_(all_cids)
         )
     )
-    rows = r.all()
+    rows = [row for row in r.all() if not study_mode.is_study_challenge(row[0])]
     by_challenge: dict[str, set[str]] = {}
     for ch_id, cid in rows:
         by_challenge.setdefault(ch_id, set()).add(cid)
@@ -1090,8 +1121,16 @@ async def _manages_linked_classroom(db: AsyncSession, user_id: str, challenge_id
 
 
 async def _can_play_challenge(
-    db: AsyncSession, user_id: str, challenge_id: str, ch: Challenge, is_admin: bool
+    db: AsyncSession, user_id: str, challenge_id: str, ch: Challenge, is_admin: bool,
+    session_number: int | None = None,
 ) -> bool:
+    # Study participants (flag on only) play their current task, nothing else.
+    participant = await study_mode.active_participant(user_id)
+    if participant is not None:
+        return bool(ch.is_active) and await study_mode.may_play(
+            db, participant, challenge_id, session_number)
+    if study_mode.is_study_challenge(challenge_id):
+        return False
     if is_admin:
         return bool(ch.is_active)
     allowed, _, _ = await _challenge_access_sets(db, user_id)
@@ -1141,6 +1180,9 @@ async def list_challenges(
     db: AsyncSession = Depends(get_db),
 ):
     allowed_ids, preview_ids, is_admin = await _challenge_access_sets(db, user_id)
+    participant = await study_mode.active_participant(user_id)
+    if participant is not None:
+        allowed_ids, preview_ids, is_admin = set(study_mode.block_task_ids(participant)), set(), False
     if not allowed_ids:
         return []
 
@@ -1189,6 +1231,9 @@ async def list_challenges(
             "group_mode": ch.id in group_ids,
         })
 
+    if participant is not None:
+        order = study_mode.block_task_ids(participant)
+        return sorted((study_mode.strip_scores(c) for c in out), key=lambda c: order.index(c["id"]))
     return out
 
 
@@ -1198,6 +1243,8 @@ async def my_husky_score(
     db: AsyncSession = Depends(get_db),
 ):
     """Husky Score = average of per-session avg PEI across all the user's ended challenge sessions."""
+    if await study_mode.active_participant(user_id) is not None:
+        return {"husky_score": None, "turns_counted": 0, "sessions_counted": 0}
     stmt = (
         select(
             func.avg(UserChallengeSession.session_avg_pei),
@@ -1217,6 +1264,216 @@ async def my_husky_score(
         "turns_counted": int(session_count or 0),
         "sessions_counted": int(session_count or 0),
     }
+
+
+_PROGRESS_DIMS = ("psq", "ccm", "tsi", "clm", "ras")
+
+
+def _session_feed_enabled(ch: Challenge | None, session_number: int) -> bool:
+    """Mirrors main._resolve_solo_study_config: a session index outside
+    sessions_data, or a missing flag, means the feed was on."""
+    data = (ch.sessions_data if ch else None) or []
+    idx = session_number - 1
+    return bool(data[idx].get("feed_enabled", True)) if 0 <= idx < len(data) else True
+
+
+@router.get("/me/progress")
+async def my_progress(
+    user_id: str = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """The student's score over time: one point per ended challenge session,
+    oldest first, with the session's average PEI and per-dimension averages.
+
+    Solo sessions read the student's own conversation. Team sessions read only
+    the student's private-coach conversation, so the point is their own average
+    (the per-student figure in _coach_session_summary), not the team's.
+
+    Sessions run with the feed off are left out: the study withholds those
+    scores from the student, and a progress chart would show them anyway.
+    Sessions with no scored turn are left out too — there is nothing to plot.
+    """
+    # (challenge_id, session_number, mode, completed_at, conversation_id)
+    candidates: list[tuple[str, int, str, datetime | None, str]] = []
+
+    solo = (await db.execute(
+        select(UserChallengeSession).where(
+            UserChallengeSession.user_id == user_id,
+            UserChallengeSession.status == "completed",
+            UserChallengeSession.conversation_id.is_not(None),
+        )
+    )).scalars().all()
+    for s in solo:
+        candidates.append((s.challenge_id, s.session_number, "solo", s.completed_at, s.conversation_id))
+
+    team = (await db.execute(
+        select(GroupSession, Conversation.id)
+        .join(Conversation, Conversation.group_session_id == GroupSession.id)
+        .where(
+            Conversation.user_id == user_id,
+            Conversation.kind == "coach_private",
+            GroupSession.status == "completed",
+        )
+    )).all()
+    for gs, conv_id in team:
+        candidates.append((gs.challenge_id, gs.session_number, "team", gs.completed_at, conv_id))
+
+    if not candidates:
+        return {"sessions": []}
+
+    challenges = {
+        ch.id: ch for ch in (await db.execute(
+            select(Challenge).where(Challenge.id.in_({c[0] for c in candidates}))
+        )).scalars().all()
+    }
+    candidates = [c for c in candidates if _session_feed_enabled(challenges.get(c[0]), c[1])]
+
+    # Same rows session_avg_pei averages: every turn with a PEI. Unscored turns
+    # (pending/failed) have a NULL PEI and drop out here.
+    scores = {
+        row[0]: row[1:] for row in (await db.execute(
+            select(
+                EvalResult.conversation_id,
+                func.count(EvalResult.pei),
+                func.avg(EvalResult.pei),
+                *(func.avg(getattr(EvalResult, d)) for d in _PROGRESS_DIMS),
+            )
+            .where(
+                EvalResult.conversation_id.in_({c[4] for c in candidates}),
+                EvalResult.pei.is_not(None),
+            )
+            .group_by(EvalResult.conversation_id)
+        )).all()
+    } if candidates else {}
+
+    def _r(v):
+        return round(float(v), 1) if v is not None else None
+
+    out = []
+    for challenge_id, session_number, mode, completed_at, conv_id in candidates:
+        row = scores.get(conv_id)
+        if not row or not row[0]:
+            continue
+        turns, avg_pei, *dims = row
+        ch = challenges.get(challenge_id)
+        out.append({
+            "challenge_id": challenge_id,
+            "title": ch.title if ch else "",
+            "week": ch.week if ch else None,
+            "session_number": session_number,
+            "mode": mode,
+            "completed_at": completed_at.isoformat() if completed_at else None,
+            "avg_pei": _r(avg_pei),
+            "turns": int(turns),
+            "dimensions": {d: _r(v) for d, v in zip(_PROGRESS_DIMS, dims)},
+        })
+    # Completed sessions always carry completed_at; the fallback only keeps a
+    # malformed row from breaking the sort.
+    out.sort(key=lambda p: (p["completed_at"] or "", p["title"], p["session_number"]))
+    return {"sessions": out}
+
+
+@router.get("/me/team-progress")
+async def my_team_progress(
+    user_id: str = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Each team this student is on, with how far it has got and, per ended
+    session, the team score, its spread and the student's own average.
+
+    The team score is the equal-weight mean of each student's own average PEI —
+    the same figure the end-of-session summary shows (main._coach_session_summary,
+    docs/metrics-codebook.md "Team PEI") — and `pei_range` is the lowest and
+    highest of those averages. Teammates' individual averages are deliberately
+    not returned: a running per-person chart invites comparison the study has
+    not decided to show. A legacy shared-chat team (one conversation for the
+    whole team) has no per-student split, so it gets its pooled turn average and
+    no range or personal figure.
+
+    A session run with the feed off is listed with `scores_hidden` and no
+    numbers, for the same reason as /me/progress.
+    """
+    teams = (await db.execute(
+        select(GroupChallenge, Challenge)
+        .join(GroupMember, GroupMember.group_id == GroupChallenge.id)
+        .join(Challenge, Challenge.id == GroupChallenge.challenge_id)
+        .where(GroupMember.user_id == user_id)
+    )).all()
+    if not teams:
+        return {"teams": []}
+    group_ids = [gc.id for gc, _ in teams]
+
+    names_by_group: dict[str, list[str]] = {}
+    for gid, uid, name in (await db.execute(
+        select(GroupMember.group_id, GroupMember.user_id, User.name)
+        .join(User, User.id == GroupMember.user_id)
+        .where(GroupMember.group_id.in_(group_ids))
+        .order_by(User.name)
+    )).all():
+        if uid != user_id:
+            names_by_group.setdefault(gid, []).append(name)
+
+    sessions_by_group: dict[str, list[GroupSession]] = {}
+    for gs in (await db.execute(
+        select(GroupSession).where(GroupSession.group_id.in_(group_ids))
+        .order_by(GroupSession.session_number)
+    )).scalars().all():
+        sessions_by_group.setdefault(gs.group_id, []).append(gs)
+
+    ended_ids = [gs.id for ss in sessions_by_group.values() for gs in ss if gs.status == "completed"]
+    # Average PEI per conversation, for every conversation in an ended session:
+    # (conversation id, owner, kind, average), so the student's own private
+    # coach and the team's shared conversation can each be picked out.
+    conv_avgs: dict[str, list[tuple[str, str, str, float]]] = {}
+    if ended_ids:
+        for conv_id, gs_id, conv_user, kind, avg in (await db.execute(
+            select(Conversation.id, Conversation.group_session_id, Conversation.user_id,
+                   Conversation.kind, func.avg(EvalResult.pei))
+            .join(EvalResult, EvalResult.conversation_id == Conversation.id)
+            .where(Conversation.group_session_id.in_(ended_ids), EvalResult.pei.is_not(None))
+            .group_by(Conversation.id, Conversation.group_session_id, Conversation.user_id, Conversation.kind)
+        )).all():
+            conv_avgs.setdefault(gs_id, []).append((conv_id, conv_user, kind, float(avg)))
+
+    def _r(v):
+        return round(v, 1) if v is not None else None
+
+    out = []
+    for gc, ch in teams:
+        rows = []
+        for gs in sessions_by_group.get(gc.id, []):
+            row = {"session_number": gs.session_number, "status": gs.status,
+                   "completed_at": gs.completed_at.isoformat() if gs.completed_at else None,
+                   "team_pei": None, "pei_range": None, "my_pei": None, "scores_hidden": False}
+            if gs.status == "completed":
+                if not _session_feed_enabled(ch, gs.session_number):
+                    row["scores_hidden"] = True
+                else:
+                    avgs = conv_avgs.get(gs.id, [])
+                    private = [(u, a) for _, u, k, a in avgs if k == "coach_private"]
+                    if private:
+                        means = [a for _, a in private]
+                        row["team_pei"] = _r(sum(means) / len(means))
+                        row["pei_range"] = {"min": _r(min(means)), "max": _r(max(means))}
+                        row["my_pei"] = _r(next((a for u, a in private if u == user_id), None))
+                    else:
+                        # The team's one conversation. Matched by id, not kind:
+                        # legacy shared conversations are stored as "solo".
+                        shared = [a for c, _, _, a in avgs if c == gs.conversation_id]
+                        row["team_pei"] = _r(shared[0]) if shared else None
+            rows.append(row)
+        out.append({
+            "group_id": gc.id,
+            "challenge_id": ch.id,
+            "title": ch.title,
+            "team_name": gc.name,
+            "teammates": names_by_group.get(gc.id, []),
+            "total_sessions": ch.total_sessions,
+            "sessions_completed": sum(1 for r in rows if r["status"] == "completed"),
+            "sessions": rows,
+        })
+    out.sort(key=lambda t: t["title"])
+    return {"teams": out}
 
 
 @router.post("", status_code=201)
@@ -1263,6 +1520,10 @@ async def create_challenge(
             mode=body.mode,
             team_min=body.team_min,
             team_max=body.team_max,
+            # New team assignments start with every ready mark required, so no
+            # one student can hand in for the team unless the instructor turns
+            # it off. Existing assignments keep the setting they have.
+            require_all_ready=body.mode == "group",
         )
     )
     await db.commit()
@@ -1365,6 +1626,11 @@ async def get_challenge(
         visible = True
     else:
         visible = False
+    if study_mode.is_study_challenge(ch.id):
+        visible = False
+    participant = await study_mode.active_participant(user_id)
+    if participant is not None:
+        visible = bool(ch.is_active) and ch.id in study_mode.block_task_ids(participant)
     if not visible:
         raise HTTPException(status_code=404, detail="Challenge not found")
 
@@ -1419,7 +1685,7 @@ async def get_challenge(
 
     group_mode, group, group_settings = await _student_group_info(db, user_id, challenge_id)
 
-    return {
+    return (study_mode.strip_scores if participant is not None else dict)({
         "id": ch.id,
         "title": ch.title,
         "description": ch.description,
@@ -1437,7 +1703,7 @@ async def get_challenge(
         # not a group challenge for this student).
         "group_settings": group_settings,
         "sections": _sections_of(ch),
-    }
+    })
 
 
 async def _finish_hints(db: AsyncSession, user_id: str, challenge_id: str, us) -> dict:
@@ -1465,7 +1731,7 @@ async def start_session(
         raise HTTPException(status_code=404, detail="Challenge not found")
 
     _, _, is_admin = await _challenge_access_sets(db, user_id)
-    if not await _can_play_challenge(db, user_id, challenge_id, ch, is_admin):
+    if not await _can_play_challenge(db, user_id, challenge_id, ch, is_admin, session_number):
         raise HTTPException(status_code=404, detail="Challenge not found")
 
     if session_number < 1 or session_number > ch.total_sessions:
@@ -1497,6 +1763,16 @@ async def start_session(
     )
     session_record = existing_result.scalar_one_or_none()
 
+    # Study participants (flag on only): every task has the study's cap (none
+    # in Lucy's design), and no new task starts once their study session is over.
+    participant = await study_mode.active_participant(user_id)
+    time_limit = ch.time_limit_minutes
+    if participant is not None:
+        time_limit = study_mode.task_time_limit(participant)
+        starting = session_record is None or session_record.status == "not_started"
+        if starting and await study_mode.window_closed(participant):
+            raise HTTPException(status_code=403, detail=study_mode.STUDY_ENDED_DETAIL)
+
     if not session_record:
         session_record = UserChallengeSession(
             user_id=user_id,
@@ -1507,7 +1783,7 @@ async def start_session(
             # Snapshot the challenge's timer settings now, so later instructor
             # edits don't change the rules mid-attempt. The countdown is anchored
             # to started_at + time_limit_minutes.
-            time_limit_minutes=ch.time_limit_minutes,
+            time_limit_minutes=time_limit,
             min_turns=ch.min_turns,
         )
         db.add(session_record)
@@ -1516,9 +1792,15 @@ async def start_session(
     elif session_record.status == "not_started":
         session_record.status = "in_progress"
         session_record.started_at = datetime.utcnow()
-        session_record.time_limit_minutes = ch.time_limit_minutes
+        session_record.time_limit_minutes = time_limit
         session_record.min_turns = ch.min_turns
         await db.commit()
+
+    # The block a participant is in when the session starts decides feedback
+    # for the whole session. Refused rather than started without one: a
+    # session with no snapshot would run hidden, silently changing the arm.
+    if participant is not None and not await study_mode.snapshot_block(participant, session_record):
+        raise HTTPException(status_code=503, detail="Could not start the session. Try again.")
 
     sd = ch.sessions_data[session_number - 1]
     return {
@@ -1680,7 +1962,7 @@ async def complete_session(
     if not ch:
         raise HTTPException(status_code=404, detail="Challenge not found")
     _, _, is_admin = await _challenge_access_sets(db, user_id)
-    if not await _can_play_challenge(db, user_id, challenge_id, ch, is_admin):
+    if not await _can_play_challenge(db, user_id, challenge_id, ch, is_admin, session_number):
         raise HTTPException(status_code=404, detail="Challenge not found")
 
     result = await db.execute(
@@ -1703,6 +1985,9 @@ async def complete_session(
     # design — a client that skips a step, or a stale tab, must not be able to
     # close the session without them.
     check = await finish_check(db, user_id, challenge_id, session_record)
+    if not check.past_deadline and await study_mode.in_end_grace(user_id, session_record):
+        check.past_deadline = True
+    await study_mode.require_a_turn(db, user_id, session_record, check.past_deadline)
     raise_if_blocked(check)
 
     session_record.status = "completed"
@@ -1712,6 +1997,7 @@ async def complete_session(
     if session_record.end_reason is None:
         session_record.end_reason = "timer_expired" if check.past_deadline else "manual"
     await db.commit()
+    await study_mode.advance_if_block_done(user_id, challenge_id)
 
     if check.revision_owed_turn is not None:
         # Only reachable past the deadline (otherwise the check refused).

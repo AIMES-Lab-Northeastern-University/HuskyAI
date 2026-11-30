@@ -59,7 +59,7 @@ def main() -> int:
         from google.genai import types
 
         # Match Workspace (main.py); override with VERIFY_GEMINI_MODEL if needed.
-        model = os.getenv("VERIFY_GEMINI_MODEL", "gemini-2.5-flash").strip()
+        model = os.getenv("VERIFY_GEMINI_MODEL", "gemini-2.5-pro").strip()
         client = genai.Client(api_key=g_key)
         resp = client.models.generate_content(
             model=model,
