@@ -183,6 +183,56 @@ export function StudyTaskEnded({ canViewAnalysis = false, onViewAnalysis, study 
   )
 }
 
+/** Asked before a participant's "Finish task" takes effect: finishing replaces
+ * the conversation (on a survey link, by the completion code, while the
+ * survey's answer boxes sit on the same page), so a participant who finishes
+ * before answering can no longer look back at it. An in-page dialog, not
+ * window.confirm, which browsers may block inside the survey's iframe.
+ * Participants only; the timer's auto-end does not ask. */
+export function FinishTaskConfirm({ fromSurvey = false, onConfirm, onCancel }) {
+  const backRef = useRef(null)
+  useEffect(() => {
+    backRef.current?.focus()
+    const onKey = (e) => { if (e.key === 'Escape') onCancel() }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [onCancel])
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/30 p-4"
+      data-testid="finish-confirm">
+      <div role="dialog" aria-modal="true" aria-labelledby="finish-confirm-title"
+        aria-describedby="finish-confirm-body"
+        className="w-full max-w-[440px] bg-[#FDFCFB] border-[1.5px] border-[#E7E0D8] rounded-[12px] p-5 text-left shadow-lg">
+        <div id="finish-confirm-title" className="text-[15px] font-semibold text-[#2D2926] mb-2">
+          Finish this task?
+        </div>
+        <div id="finish-confirm-body" className="text-[13px] text-[#4A4440] leading-relaxed mb-4">
+          {fromSurvey ? (<>
+            <p className="mb-2">Once you finish, you will no longer be able to see your
+              conversation with the AI. It will be replaced by your completion code.</p>
+            <p>Please fill in your answers on the survey page first, while you can still
+              see the conversation.</p>
+          </>) : (
+            <p>Once you finish, you will no longer be able to send messages or go back to
+              your conversation with the AI. If you still need anything from it, check it
+              before you finish.</p>
+          )}
+        </div>
+        <div className="flex justify-end gap-2">
+          <button type="button" ref={backRef} onClick={onCancel}
+            className="px-4 py-[7px] bg-[#FDFCFB] text-[#4A4440] border-[1.5px] border-[#E7E0D8] rounded-[8px] text-[13px] font-semibold cursor-pointer">
+            Go back
+          </button>
+          <button type="button" onClick={onConfirm}
+            className="px-4 py-[7px] bg-[#C8102E] text-white border-0 rounded-[8px] text-[13px] font-semibold cursor-pointer">
+            Yes, finish task
+          </button>
+        </div>
+      </div>
+    </div>
+  )
+}
+
 /** Whether the finished task has moved past page 1, so StudyTaskFinishedPage
  * takes over the whole workspace (the task and the chat are no longer shown). */
 export function studyTakesOver(study) {

@@ -10,7 +10,7 @@ import { API_URL, authHeaders, formatApiErrorDetail, clearSession, readApiError 
 import { DIM_META, PEI_INFO } from '../lib/metricInfo'
 import {
   STUDY_TASK_COUNT, StudyTaskEnded, StudyTaskFinishedPage, StudyTaskUnavailable, isParticipant,
-  maskFeedbackFrame, NEUTRAL_PANEL_TEXT, studyTakesOver, useCompletion,
+  FinishTaskConfirm, maskFeedbackFrame, NEUTRAL_PANEL_TEXT, studyTakesOver, useCompletion,
 } from '../lib/study'
 import { SAMPLE_EVAL, cannedAssistantReply, DEMO_CHALLENGE_CONTEXTS } from '../demo/demoData'
 
@@ -611,6 +611,9 @@ export default function Workspace() {
   // session_init). While set, End Session is disabled rather than left to fail.
   const [revisionOwedTurn, setRevisionOwedTurn] = useState(null)
   const [endingSession, setEndingSession] = useState(false)
+  // A participant's Finish task asks first (FinishTaskConfirm); nobody else's does.
+  const [confirmingFinish, setConfirmingFinish] = useState(false)
+  const cancelFinish = useCallback(() => setConfirmingFinish(false), [])
   const [endError, setEndError]           = useState('')
   const [sessionScore, setSessionScore]   = useState(null)
   const [endReason, setEndReason]         = useState(null) // "manual" | "timer_expired" | null
@@ -1358,8 +1361,12 @@ export default function Workspace() {
               return (
                 <>
                 {endError && <span role="alert" style={{ fontSize: '12px', color: '#C8102E' }}>{endError}</span>}
+                {confirmingFinish && !sessionEnded && (
+                  <FinishTaskConfirm fromSurvey={fromSurvey} onCancel={cancelFinish}
+                    onConfirm={() => { setConfirmingFinish(false); handleEndSession() }} />
+                )}
                 <button
-                  onClick={() => handleEndSession()}
+                  onClick={() => setConfirmingFinish(true)}
                   disabled={disabled}
                   title={sessionEnded || saved ? undefined
                     : (turnCount >= 1 || isEvaluating || isStreaming || isTyping ? 'Saving your message…' : 'Send at least one message first')}
